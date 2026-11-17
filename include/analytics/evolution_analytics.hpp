@@ -11,7 +11,7 @@
 struct PopulationSnapshot {
     std::uint64_t tick{};
     std::size_t population{};
-    std::uint64_t light_energy{};
+    std::uint64_t light_energy{};       // summed over all cells
     std::uint64_t chemical_energy{};
     double average_energy{};
     std::uint32_t max_generation{};

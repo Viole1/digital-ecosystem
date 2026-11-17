@@ -25,14 +25,18 @@ namespace {
 constexpr unsigned WindowWidth = 1390;
 constexpr unsigned WindowHeight = 700;
 
-constexpr float DishRadius = 300.0f;
-constexpr sf::Vector2f DishCenter{ 310.0f, 350.0f };
+constexpr std::uint16_t GridWidth = 24;
+constexpr std::uint16_t GridHeight = 16;
+constexpr float CellSize = 24.0f;
+constexpr sf::Vector2f GridOrigin{ 20.0f, 158.0f };
 constexpr float PanelX = 640.0f;
 constexpr float PanelWidth = 260.0f;
 constexpr float InspectorX = 930.0f;
 constexpr float InspectorWidth = 440.0f;
 constexpr std::size_t GraphSamples = 260;
 constexpr std::size_t LegendGenomes = 5;
+constexpr int DefaultTicksPerSecond = 16;    // slow enough to follow, and to click on, a moving organism
+constexpr int MaxTicksPerSecond = 960;
 
 const sf::Color Background(12, 16, 28);
 const sf::Color PanelColor(18, 24, 40);
@@ -119,16 +123,15 @@ sf::Color genome_color(const Genome& genome, std::uint8_t alpha = 255) {
     return from_hue(unit(mix(hash), 0), alpha);
 }
 
-// The organism has no position in the simulation, so it floats around a fixed random spot inside the dish.
+// The organism is drawn in its cell. Its place inside the cell and the small wobble are only for looks,
+// so organisms that share a cell do not sit on top of each other.
 sf::Vector2f organism_position(const Organism& organism, float seconds) {
     const auto hash = mix(organism.id);
-    const float angle = unit(hash, 0) * 6.2831853f;
-    const float distance = std::sqrt(unit(hash, 16)) * (DishRadius - 30.0f);
     const float phase = unit(hash, 32) * 6.2831853f;
 
     return {
-        DishCenter.x + distance * std::cos(angle) + 5.0f * std::sin(seconds * 0.9f + phase),
-        DishCenter.y + distance * std::sin(angle) + 5.0f * std::cos(seconds * 1.1f + phase)
+        GridOrigin.x + (organism.position.x + 0.2f + 0.6f * unit(hash, 0)) * CellSize + 1.5f * std::sin(seconds * 0.9f + phase),
+        GridOrigin.y + (organism.position.y + 0.2f + 0.6f * unit(hash, 16)) * CellSize + 1.5f * std::cos(seconds * 1.1f + phase)
     };
 }
 
@@ -136,20 +139,20 @@ sf::Vector2f organism_position(const Organism& organism, float seconds) {
 float organism_radius(const Organism& organism) {
     const float growth = std::min(1.0f, (organism.age + 1) / 12.0f);
     const float energy = static_cast<float>(organism.energy) / EnergyCosts::MaximumEnergy;
-    return (6.0f + 12.0f * energy) * growth;
+    return (3.0f + 6.0f * energy) * growth;
 }
 
 void draw_organism(sf::RenderTarget& target, const Organism& organism, float seconds, bool selected) {
     const auto position = organism_position(organism, seconds);
     const float radius = organism_radius(organism);
 
-    draw_circle(target, position, radius * 1.8f, genome_color(organism.genome, 35));
-    draw_circle(target, position, radius, genome_color(organism.genome, 220), genome_color(organism.genome), 1.5f);
+    draw_circle(target, position, radius * 1.6f, genome_color(organism.genome, 40));
+    draw_circle(target, position, radius, genome_color(organism.genome, 230), genome_color(organism.genome), 1.0f);
     draw_circle(target, { position.x - radius * 0.25f, position.y - radius * 0.25f }, radius * 0.35f,
                 sf::Color(255, 255, 255, 120));
 
     if (selected) {
-        draw_circle(target, position, radius + 6.0f, sf::Color::Transparent, sf::Color::White, 2.0f);
+        draw_circle(target, position, radius + 5.0f, sf::Color::Transparent, sf::Color::White, 2.0f);
     }
 }
 
@@ -162,8 +165,8 @@ std::uint64_t pick_organism(const std::vector<Organism>& organisms, sf::Vector2f
         const auto position = organism_position(organism, seconds);
         const float distance = std::hypot(position.x - point.x, position.y - point.y);
 
-        // Small organisms are hard to hit, so every one gets at least a 10 pixel target.
-        if (distance <= std::max(organism_radius(organism), 10.0f) && (best_id == 0 || distance < best_distance)) {
+        // Organisms jump from cell to cell, so the nearest one within a cell's distance counts as hit.
+        if (distance <= CellSize && (best_id == 0 || distance < best_distance)) {
             best_id = organism.id;
             best_distance = distance;
         }
@@ -171,9 +174,28 @@ std::uint64_t pick_organism(const std::vector<Organism>& organisms, sf::Vector2f
     return best_id;
 }
 
-void draw_dish(sf::RenderTarget& target) {
-    draw_circle(target, DishCenter, DishRadius + 6.0f, LineColor);
-    draw_circle(target, DishCenter, DishRadius, PanelColor);
+// Every cell is tinted yellow by the light and green by the chemical energy that is left in it.
+void draw_world(sf::RenderTarget& target, const World& world) {
+    draw_rectangle(target, { GridOrigin.x - 4.0f, GridOrigin.y - 4.0f },
+                   { world.width() * CellSize + 8.0f, world.height() * CellSize + 8.0f }, LineColor);
+
+    const auto fraction = [&](ResourceType type, Position position) {
+        const auto& cell = world.cell(type, position);
+        return static_cast<float>(cell.available_energy()) / static_cast<float>(cell.maximum_energy());
+    };
+
+    for (std::uint16_t y = 0; y < world.height(); ++y) {
+        for (std::uint16_t x = 0; x < world.width(); ++x) {
+            const sf::Vector2f corner{ GridOrigin.x + x * CellSize, GridOrigin.y + y * CellSize };
+            const sf::Vector2f size{ CellSize - 1.0f, CellSize - 1.0f };
+
+            draw_rectangle(target, corner, size, PanelColor);
+            draw_rectangle(target, corner, size, sf::Color(LightColor.r, LightColor.g, LightColor.b,
+                static_cast<std::uint8_t>(150.0f * fraction(ResourceType::Light, { x, y }))));
+            draw_rectangle(target, corner, size, sf::Color(ChemicalColor.r, ChemicalColor.g, ChemicalColor.b,
+                static_cast<std::uint8_t>(150.0f * fraction(ResourceType::Chemical, { x, y }))));
+        }
+    }
 }
 
 // ---- Panels ----
@@ -209,7 +231,7 @@ std::string format_stats(const PopulationSnapshot& snapshot, int speed, bool pau
          << "Genomes: " << snapshot.distinct_genomes << '\n'
          << "Diversity: " << snapshot.shannon_diversity << '\n'
          << "Max generation: " << snapshot.max_generation << '\n'
-         << "Speed: x" << speed << (paused ? " (paused)" : "");
+         << "Speed: " << speed << " ticks/s" << (paused ? " (paused)" : "");
     return text.str();
 }
 
@@ -273,20 +295,20 @@ void draw_help(sf::RenderTarget& target, const TextRenderer& text) {
     struct Line { std::string string; unsigned size; sf::Color color; };
     const Line lines[] = {
         { "DIGITAL ECOSYSTEM", 28, PopulationColor },
-        { "Every circle is a living program. It harvests energy from the world, pays for every\n"
+        { "Every circle is a living program. It harvests energy from the cell it stands in, pays for every\n"
           "instruction it runs, and copies itself when it has enough. Copies can mutate.", 16, TextColor },
         { "WHAT YOU SEE", 18, LightColor },
-        { "Circle size     energy of the organism: bigger means richer\n"
-          "Circle color    its genome: the same color means the same program\n"
-          "New color       a mutation happened and a new variant was born\n"
-          "Tiny dot        a newborn, it grows as it ages\n"
-          "Bars            energy left in the two food sources (an empty bar: all of it was eaten)\n"
-          "Graph           white: population, yellow: light, green: chemical", 16, TextColor },
+        { "Map            yellow cells hold light energy (brighter: more left); chemical energy is green\n"
+          "Circle size    energy of the organism: bigger means richer\n"
+          "Circle color   its genome: the same color means the same program\n"
+          "New color      a mutation happened and a new variant was born\n"
+          "Tiny dot       a newborn, it grows as it ages\n"
+          "Bars, graph    total energy left in the world; white line: population", 16, TextColor },
         { "WHAT TO WATCH", 18, LightColor },
-        { "- Population grows when food is plentiful and crashes when it runs out.\n"
-          "- A color that spreads is a successful strategy; a color that vanishes failed.\n"
-          "- The light source weakens and recovers over time. Who adapts to it?\n"
-          "- Organisms that harvest Chemical survive when light is scarce.", 16, TextColor },
+        { "- Food is scarce: a few springs and light that drops into random cells. Most cells are empty.\n"
+          "- Foragers walk towards light and wanderers walk at random. A mutant can learn to walk too.\n"
+          "- Hunters take energy from another organism in their cell and can kill it; parasites only drain it.\n"
+          "- A color that spreads is a successful strategy; a color that vanishes failed.", 16, TextColor },
         { "TRY IT", 18, LightColor },
         { "Click a circle to read its genome and the mutations in its family line.\n"
           "Space: pause     Up / Down: simulation speed     H: show or hide this help", 16, TextColor },
@@ -302,27 +324,64 @@ void draw_help(sf::RenderTarget& target, const TextRenderer& text) {
     }
 }
 
+// The energy left in all cells as a fraction of what the cells could hold.
+double energy_stock(const World& world, ResourceType type) {
+    const auto capacity = world.cells(type).size() * world.cell(type, {}).maximum_energy();
+    return static_cast<double>(world.total_energy(type)) / static_cast<double>(capacity);
+}
+
+// Light is rich in the west and fades to nothing in the middle, chemical energy is the mirror image in the east.
+World make_world() {
+    World world(GridWidth, GridHeight, Environment{ 0, 200, 0, 10 }, Environment{ 0, 200, 0, 10 });
+
+    for (std::uint16_t y = 0; y < GridHeight; ++y) {
+        for (std::uint16_t x = 0; x < GridWidth; ++x) {
+            // Cells that never regenerate a resource start without it, so the map shows where the food is.
+            const std::uint32_t light_rate = x < 10 ? 3 * (10 - x) : 0;
+            const std::uint32_t chemical_rate = x > 13 ? 3 * (x - 13) : 0;
+            world.cell(ResourceType::Light, { x, y }) = Environment{ light_rate > 0 ? 100u : 0u, 200, light_rate, 10 };
+            world.cell(ResourceType::Chemical, { x, y }) = Environment{ chemical_rate > 0 ? 100u : 0u, 200, chemical_rate, 10 };
+        }
+    }
+    return world;
+}
+
+// random world
+World make_random_world() {
+    RandomGenerator random(42);
+    World world(24, 16, Environment{ 0, 200, 0, 10 }, Environment{ 0, 1, 0, 0});
+
+    for (std::uint16_t y = 0; y < 16; ++y) {
+        for (std::uint16_t x = 0; x < 24; ++x) {
+            if (random.next_below(100) < 10) {
+                world.cell(ResourceType::Light, { x, y }) = Environment{ 100, 200, 15, 10 };
+            }
+        }
+    }
+
+	return world;
+}
+
 } // namespace
 
 int main() {
     SimulationConfig config;
     config.mutation.probability_ppm = 5000;
     config.mutation.mode = MutationMode::ValidOperands;
+    config.drops[static_cast<std::size_t>(ResourceType::Light)] = { 4, 100 };
 
-    const Environment light{ 2000, 10000, 100, 10 };
-    const Environment chemical{ 2000, 10000, 20, 10 };
-    Simulation simulation(config, light, chemical);
-
-    // Light goes through abundance, scarcity and abundance again.
-    simulation.set_schedule(ResourceType::Light, EnvironmentScheduler({
-        { 0, 100, 10 }, { 1001, 30, 10 }, { 2001, 150, 10 } }));
+    Simulation simulation(config, make_random_world());
 
     LineageTracker lineage;
     simulation.add_observer(lineage);
 
-    for (int i = 0; i < 5; ++i) {
-        simulation.add_organism(make_farmer());
-        simulation.add_organism(make_chemical_farmer());
+    // Different strategies, spread over the map in a fixed pattern.
+    const Genome founders[] = {
+        make_forager(), make_wanderer(), make_forager(), make_hunter(), make_wanderer(), make_parasite()
+    };
+    for (std::uint16_t i = 0; i < 24; ++i) {
+        simulation.add_organism(founders[i % std::size(founders)],
+            { static_cast<std::uint16_t>(i * 7 % GridWidth), static_cast<std::uint16_t>(i * 5 % GridHeight) });
     }
 
     sf::ContextSettings settings;
@@ -336,11 +395,14 @@ int main() {
     std::uint64_t selected = 0;
     bool show_help = true;
     bool paused = false;
-    int ticks_per_frame = 1;
+    int ticks_per_second = DefaultTicksPerSecond;
+    float tick_budget = 0.0f;   // ticks that are due; ticks are paid for by the time that passes between frames
     sf::Clock clock;
+    sf::Clock frame_clock;
 
     while (window.isOpen()) {
         const float seconds = clock.getElapsedTime().asSeconds();
+        const float frame_seconds = std::min(frame_clock.restart().asSeconds(), 0.1f);
 
         while (const auto event = window.pollEvent()) {
             if (event->is<sf::Event::Closed>()) {
@@ -351,9 +413,9 @@ int main() {
                 } else if (key->code == sf::Keyboard::Key::Space) {
                     paused = !paused;
                 } else if (key->code == sf::Keyboard::Key::Up) {
-                    ticks_per_frame = std::min(ticks_per_frame * 2, 64);
+                    ticks_per_second = std::min(ticks_per_second * 2, MaxTicksPerSecond);
                 } else if (key->code == sf::Keyboard::Key::Down) {
-                    ticks_per_frame = std::max(ticks_per_frame / 2, 1);
+                    ticks_per_second = std::max(ticks_per_second / 2, 1);
                 }
             } else if (const auto* click = event->getIf<sf::Event::MouseButtonPressed>()) {
                 if (click->button == sf::Mouse::Button::Left && !show_help) {
@@ -362,25 +424,25 @@ int main() {
             }
         }
 
-        for (int i = 0; i < ticks_per_frame && !paused && !show_help; ++i) {
+        tick_budget = paused || show_help ? 0.0f : tick_budget + frame_seconds * static_cast<float>(ticks_per_second);
+
+        for (; tick_budget >= 1.0f; tick_budget -= 1.0f) {
             simulation.tick();
             history[0].push_back(static_cast<double>(simulation.organisms().size()) / config.maximum_population);
-            history[1].push_back(static_cast<double>(simulation.environment(ResourceType::Light).available_energy())
-                                 / light.maximum_energy());
-            history[2].push_back(static_cast<double>(simulation.environment(ResourceType::Chemical).available_energy())
-                                 / chemical.maximum_energy());
+            history[1].push_back(energy_stock(simulation.world(), ResourceType::Light));
+            history[2].push_back(energy_stock(simulation.world(), ResourceType::Chemical));
         }
 
         window.clear(Background);
 
-        draw_dish(window);
+        draw_world(window, simulation.world());
         for (const auto& organism : simulation.organisms()) {
             draw_organism(window, organism, seconds, organism.id == selected);
         }
 
         const auto snapshot = take_snapshot(simulation);
         text.draw(window, "Digital Ecosystem", { PanelX, 20.0f }, 24, PopulationColor);
-        text.draw(window, format_stats(snapshot, ticks_per_frame, paused), { PanelX, 60.0f }, 16, TextColor);
+        text.draw(window, format_stats(snapshot, ticks_per_second, paused), { PanelX, 60.0f }, 16, TextColor);
 
         text.draw(window, "Light energy left", { PanelX, 190.0f }, 14, LightColor);
         draw_bar(window, 210.0f, history[1].empty() ? 0.0 : history[1].back(), LightColor);

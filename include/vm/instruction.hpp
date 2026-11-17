@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/position.hpp"
 #include "genetics/genome.hpp"
 
 #include <cstddef>
@@ -18,7 +19,10 @@ enum class Opcode : std::uint8_t {
 	Harvest = 0x08,
 	Replicate = 0x09,
 	Sleep = 0x0A,
-	Halt = 0x0B
+	Halt = 0x0B,
+	Move = 0x0C,
+	Attack = 0x0D,
+	Leech = 0x0E
 };
 
 // Values accepted by SENSE as operand b.
@@ -26,8 +30,32 @@ enum class SenseTarget : std::uint8_t {
 	OwnEnergy = 0,
 	Age = 1,
 	LightEnergy = 2,
-	ChemicalEnergy = 3
+	ChemicalEnergy = 3,
+	Crowd = 4           // number of other organisms in the cell
 };
+
+// SENSE operand c for the energy and crowd targets: where to look.
+// 0 is the organism's own cell, 1..4 is the neighbor in Direction (c - 1). Cells beyond the edge read as 0.
+inline constexpr std::size_t SenseLookCount = 1 + DirectionCount;
+
+// Values accepted by MOVE as operand a. 0..3 are the compass directions (see Direction),
+// the rest let the organism move without knowing the map:
+//   Random          a random neighbor;
+//   TowardLight     the neighbor with strictly more light than the own cell, none if there is no such one
+//   TowardChemical  the same for chemical energy;
+//   TowardCrowd     the neighbor with the most other organisms, a random neighbor if all neighbors are empty.
+enum class MoveMode : std::uint8_t {
+	North = 0,
+	East = 1,
+	South = 2,
+	West = 3,
+	Random = 4,
+	TowardLight = 5,
+	TowardChemical = 6,
+	TowardCrowd = 7
+};
+
+inline constexpr std::size_t MoveModeCount = 8;
 
 struct Instruction {
 	Opcode opcode{};

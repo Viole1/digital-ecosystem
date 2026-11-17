@@ -9,6 +9,7 @@ add_library(DigitalEcosystemCore
     src/core/environment.cpp
     src/core/environment_scheduler.cpp
     src/core/organism.cpp
+    src/core/world.cpp
     src/experiments/strategies.cpp
     src/genetics/genome_diff.cpp
     src/genetics/genome_mutator.cpp

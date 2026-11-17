@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include "core/position.hpp"
 #include "genetics/genome.hpp"
 #include "vm/vm_state.hpp"
 
@@ -15,4 +16,5 @@ struct Organism {
     std::uint32_t age{};
     std::uint32_t generation{};
     std::uint32_t offspring{};
+    Position position{};            // the cell the organism is in
 };

@@ -1,4 +1,5 @@
 #include "genetics/genome_mutator.hpp"
+#include "core/position.hpp"
 #include "core/resource.hpp"
 #include "vm/instruction.hpp"
 #include "vm/vm_state.hpp"
@@ -7,9 +8,9 @@
 
 namespace {
 
-constexpr std::uint32_t OpcodeCount = static_cast<std::uint32_t>(Opcode::Halt) + 1;
+constexpr std::uint32_t OpcodeCount = static_cast<std::uint32_t>(Opcode::Leech) + 1;
 constexpr std::uint32_t RegisterCount = VMState::RegisterCount;
-constexpr std::uint32_t SenseTargetCount = static_cast<std::uint32_t>(SenseTarget::ChemicalEnergy) + 1;
+constexpr std::uint32_t SenseTargetCount = static_cast<std::uint32_t>(SenseTarget::Crowd) + 1;
 constexpr std::uint32_t AnyByte = 256;
 
 // How many values the operand accepts: 0..range-1. The operand index is 0 for a, 1 for b, 2 for c.
@@ -29,11 +30,13 @@ std::uint32_t operand_range(Opcode opcode, int operand, std::uint32_t instructio
         return operand == 2 ? instruction_count : RegisterCount;
     case Opcode::Sense:
         if (operand == 0) return RegisterCount;
-        return operand == 1 ? SenseTargetCount : AnyByte;
+        return operand == 1 ? SenseTargetCount : SenseLookCount;
     case Opcode::Harvest:
         if (operand == 0) return RegisterCount;          // a = register
         return operand == 1 ? ResourceCount : AnyByte;   // b = resource
-    default:                                             // NOP, REPLICATE, SLEEP (any count), HALT
+    case Opcode::Move:
+        return operand == 0 ? MoveModeCount : AnyByte;   // a = move mode
+    default:                                             // NOP, REPLICATE, SLEEP (any count), HALT, ATTACK, LEECH
         return AnyByte;
     }
 }

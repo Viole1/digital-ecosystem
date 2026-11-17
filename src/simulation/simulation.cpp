@@ -3,18 +3,22 @@
 
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
-Simulation::Simulation(
-    SimulationConfig config,
-    Environment light,
-    Environment chemical
-)
+Simulation::Simulation(SimulationConfig config, Environment light, Environment chemical)
+    : Simulation(config, World(1, 1, light, chemical))
+{
+}
+
+Simulation::Simulation(SimulationConfig config, World world)
     : config_(config),
-      environments_{ std::move(light), std::move(chemical) },
+      world_(std::move(world)),
       mutator_(config.mutation),
-      random_(config.random_seed)
+      random_(config.random_seed),
+      drop_random_(config.random_seed ^ 0xA5A5A5A5A5A5A5A5ULL),
+      movement_random_(config.random_seed ^ 0x5A5A5A5A5A5A5A5AULL)
 {
     if (config_.maximum_population == 0) {
         throw std::invalid_argument("Maximum population must be at least 1");
@@ -35,11 +39,15 @@ Simulation::Simulation(
     }
 }
 
-void Simulation::add_organism(Genome genome) {
+void Simulation::add_organism(Genome genome, Position position) {
     if (!genome.is_valid()) {
         throw std::invalid_argument(
             "Genome must contain 1..64 instructions of 4 bytes each"
         );
+    }
+
+    if (!world_.contains(position)) {
+        throw std::invalid_argument("Position is outside of the world");
     }
 
     if (organisms_.size() >= config_.maximum_population) {
@@ -54,7 +62,9 @@ void Simulation::add_organism(Genome genome) {
         .state = {},
         .energy = EnergyCosts::InitialEnergy,
         .age = 0,
-        .generation = 0
+        .generation = 0,
+        .offspring = 0,
+        .position = position
     });
     ++next_organism_id_;
 
@@ -86,11 +96,15 @@ void Simulation::set_schedule(ResourceType type, EnvironmentScheduler scheduler)
 void Simulation::tick() {
     ++current_tick_;
 
-    // 1. Apply the scheduled rates and regenerate environmental resources.
+    // 1. Apply the scheduled rates, regenerate environmental resources and drop new energy.
     for (std::size_t i = 0; i < ResourceCount; ++i) {
-        schedulers_[i].apply(environments_[i], current_tick_);
-        environments_[i].regenerate();
+        const auto type = static_cast<ResourceType>(i);
+        for (auto& cell : world_.cells(type)) {
+            schedulers_[i].apply(cell, current_tick_);
+            cell.regenerate();
+        }
     }
+    drop_energy();
 
     // 2. Maintenance, aging and VM execution for organisms that exist now.
     // Offspring are created later in this tick and start acting on the next one.
@@ -171,11 +185,11 @@ void Simulation::service_organism(Organism& organism) {
 
 void Simulation::run_vm(Organism& organism) {
     std::array<std::uint32_t, ResourceCount> harvested_this_tick{};
+    bool stole_this_tick = false;
 
     // The budget covers the whole tick, even when the VM is resumed after an action.
     for (std::uint32_t budget = config_.instruction_budget_per_tick; budget > 0; --budget) {
-        const VMContext context{ { environments_[0].available_energy(), environments_[1].available_energy() } };
-        const VMStepResult result = vm_.step(organism, context);
+        const VMStepResult result = vm_.step(organism, look_around(organism));
 
         // An organism with a failed VM is never stepped again, so it is counted once.
         if (organism.state.status == VMStatus::Error) {
@@ -194,6 +208,18 @@ void Simulation::run_vm(Organism& organism) {
             replication_requests_.insert(organism.id);
             break;
 
+        case VMAction::Move:
+            move(organism, result.move);
+            break;
+
+        case VMAction::Attack:
+            steal(organism, true, stole_this_tick);
+            break;
+
+        case VMAction::Leech:
+            steal(organism, false, stole_this_tick);
+            break;
+
         case VMAction::Sleep:
             return;
         }
@@ -204,8 +230,141 @@ void Simulation::run_vm(Organism& organism) {
     }
 }
 
-// An organism may take at most harvest_rate energy per tick from each pool,
-// no matter how many times HARVEST is executed.
+VMContext Simulation::look_around(const Organism& organism) const {
+    // The cells in the order of the SENSE operand c: own cell, then North, East, South, West.
+    std::array<std::optional<Position>, SenseLookCount> cells;
+    cells[0] = organism.position;
+    for (std::size_t d = 0; d < DirectionCount; ++d) {
+        cells[1 + d] = world_.neighbor(organism.position, static_cast<Direction>(d));
+    }
+
+    VMContext context;
+    for (std::size_t look = 0; look < SenseLookCount; ++look) {
+        if (!cells[look]) {
+            continue;
+        }
+
+        for (std::size_t i = 0; i < ResourceCount; ++i) {
+            context.energy[i][look] = world_.cell(static_cast<ResourceType>(i), *cells[look]).available_energy();
+        }
+    }
+
+    for (const auto& other : organisms_) {
+        if (other.id == organism.id || other.energy == 0) {
+            continue;
+        }
+
+        for (std::size_t look = 0; look < SenseLookCount; ++look) {
+            if (cells[look] && *cells[look] == other.position) {
+                ++context.crowd[look];
+            }
+        }
+    }
+
+    return context;
+}
+
+void Simulation::move(Organism& organism, MoveMode mode) {
+    const auto random_direction = [&] {
+        return static_cast<Direction>(movement_random_.next_below(DirectionCount));
+    };
+
+    // The first neighbor (North, East, South, West) with strictly more than `floor` and than every neighbor
+    // before it.
+    const auto richest_neighbor = [](const VMContext::LookValues& values, std::uint64_t floor) {
+        std::optional<Direction> best;
+        for (std::size_t d = 0; d < DirectionCount; ++d) {
+            if (values[1 + d] > floor) {
+                floor = values[1 + d];
+                best = static_cast<Direction>(d);
+            }
+        }
+        return best;
+    };
+
+    std::optional<Direction> direction;
+
+    if (mode == MoveMode::Random) {
+        direction = random_direction();
+    } else if (static_cast<std::size_t>(mode) < DirectionCount) {
+        direction = static_cast<Direction>(mode);
+    } else {
+        const auto context = look_around(organism);
+
+        if (mode == MoveMode::TowardCrowd) {
+            // A predator that sees no prey keeps searching.
+            direction = richest_neighbor(context.crowd, 0);
+            if (!direction) {
+                direction = random_direction();
+            }
+        } else {
+            const auto type = mode == MoveMode::TowardLight ? ResourceType::Light : ResourceType::Chemical;
+            const auto& values = context.energy[static_cast<std::size_t>(type)];
+            direction = richest_neighbor(values, values[0]);
+        }
+    }
+
+    const auto target = direction ? world_.neighbor(organism.position, *direction) : std::nullopt;
+    if (!target) {
+        return;
+    }
+
+    organism.energy -= std::min(organism.energy, EnergyCosts::Migration);
+    organism.position = *target;
+}
+
+void Simulation::steal(Organism& thief, bool is_attack, bool& stole_this_tick) {
+    if (stole_this_tick) {
+        return;
+    }
+
+    // Ties go to the lowest id, because organisms are sorted by id.
+    Organism* victim = nullptr;
+    for (auto& other : organisms_) {
+        if (other.id != thief.id && other.energy > 0 && other.position == thief.position
+            && (victim == nullptr || other.energy > victim->energy)) {
+            victim = &other;
+        }
+    }
+    if (victim == nullptr) {
+        return;
+    }
+
+    stole_this_tick = true;
+
+    const auto amount = is_attack ? EnergyCosts::AttackAmount : EnergyCosts::LeechAmount;
+    const auto gain_percent = is_attack ? EnergyCosts::AttackGainPercent : EnergyCosts::LeechGainPercent;
+
+    // A leech leaves the victim alive.
+    const auto available = is_attack ? victim->energy : victim->energy - 1;
+    const auto taken = std::min(amount, available);
+    const auto gained = std::min(taken * gain_percent / 100, EnergyCosts::MaximumEnergy - thief.energy);
+
+    victim->energy -= taken;
+    thief.energy += gained;
+    statistics_.energy_stolen += taken;
+    if (victim->energy == 0) {
+        ++statistics_.kills;
+    }
+}
+
+void Simulation::drop_energy() {
+    for (std::size_t i = 0; i < ResourceCount; ++i) {
+        const auto type = static_cast<ResourceType>(i);
+
+        for (std::uint32_t n = 0; n < config_.drops[i].per_tick; ++n) {
+            const Position position{
+                static_cast<std::uint16_t>(drop_random_.next_below(world_.width())),
+                static_cast<std::uint16_t>(drop_random_.next_below(world_.height()))
+            };
+            // return_energy() adds energy up to the capacity of the cell.
+            world_.cell(type, position).return_energy(config_.drops[i].amount);
+        }
+    }
+}
+
+// An organism may take at most harvest_rate energy per tick from each resource, no matter how many times
+// HARVEST is executed. The rate is the one of the cell the organism is in when it harvests.
 void Simulation::harvest(
     Organism& organism,
     std::uint32_t requested,
@@ -213,9 +372,10 @@ void Simulation::harvest(
     std::array<std::uint32_t, ResourceCount>& harvested_this_tick
 ) {
     const auto index = static_cast<std::size_t>(resource);
-    auto& environment = environments_[index];
+    auto& environment = world_.cell(resource, organism.position);
 
-    const auto tick_limit = environment.harvest_rate() - harvested_this_tick[index];
+    const auto rate = environment.harvest_rate();
+    const auto tick_limit = rate > harvested_this_tick[index] ? rate - harvested_this_tick[index] : 0;
     const auto free_capacity = EnergyCosts::MaximumEnergy - organism.energy;
 
     const auto amount = environment.harvest(
@@ -255,7 +415,9 @@ void Simulation::process_replication_requests(const std::vector<std::uint64_t>& 
             .state = {},
             .energy = EnergyCosts::OffspringEnergy,
             .age = 0,
-            .generation = parent->generation + 1
+            .generation = parent->generation + 1,
+            .offspring = 0,
+            .position = parent->position
         };
         const OrganismBorn born{
             .id = offspring.id,
@@ -324,7 +486,7 @@ void Simulation::remove_dead_organisms() {
 
         const auto returned_energy =
             static_cast<std::uint64_t>(it->energy) * config_.death_energy_return_percent / 100;
-        environments_[static_cast<std::size_t>(ResourceType::Light)]
+        world_.cell(ResourceType::Light, it->position)
             .return_energy(static_cast<std::uint32_t>(returned_energy));
         it = organisms_.erase(it);
     }
@@ -334,8 +496,8 @@ const std::vector<Organism>& Simulation::organisms() const {
     return organisms_;
 }
 
-const Environment& Simulation::environment(ResourceType type) const {
-    return environments_[static_cast<std::size_t>(type)];
+const World& Simulation::world() const {
+    return world_;
 }
 
 const SimulationStatistics& Simulation::statistics() const {

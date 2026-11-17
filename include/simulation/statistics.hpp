@@ -12,6 +12,8 @@ struct SimulationStatistics {
 	std::uint64_t deaths_by_no_energy{};
 	std::uint64_t deaths_by_age{};
 	std::uint64_t vm_errors{};          // organisms whose VM entered the Error state
+	std::uint64_t energy_stolen{};      // energy taken from victims by ATTACK and LEECH
+	std::uint64_t kills{};              // victims that an ATTACK left without energy
 	// Energy moved from each environment pool into organisms, indexed by ResourceType.
 	std::array<std::uint64_t, ResourceCount> energy_harvested{};
 	// Sums over organisms that have already died (completed life cycles).

@@ -13,6 +13,7 @@
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 
@@ -45,7 +46,15 @@ Organism make_organism(Genome genome) {
 }
 
 VMStepResult step(Organism& organism, std::uint64_t light_energy = 0, std::uint64_t chemical_energy = 0) {
-    return VirtualMachine{}.step(organism, VMContext{ { light_energy, chemical_energy } });
+    VMContext context;
+    context.energy[static_cast<std::size_t>(ResourceType::Light)][0] = light_energy;
+    context.energy[static_cast<std::size_t>(ResourceType::Chemical)][0] = chemical_energy;
+    return VirtualMachine{}.step(organism, context);
+}
+
+// The energy of the cell in a one-cell world.
+std::uint64_t cell_energy(const Simulation& simulation, ResourceType type = ResourceType::Light) {
+    return simulation.world().cell(type, {}).available_energy();
 }
 
 void run_steps(Organism& organism, int count) {
@@ -187,7 +196,7 @@ void test_errors() {
     expect_error(encode_program({ {Opcode::Load, 4, 1, 0} }), VMError::InvalidRegister, cost);
     expect_error(encode_program({ {Opcode::Add, 0, 1, 9} }), VMError::InvalidRegister, cost);
     expect_error(encode_program({ {Opcode::Jmp, 5, 0, 0} }), VMError::InvalidAddress, cost);
-    expect_error(encode_program({ {Opcode::Sense, 0, 4, 0} }), VMError::InvalidSelector, cost);
+    expect_error(encode_program({ {Opcode::Sense, 0, 5, 0} }), VMError::InvalidSelector, cost);
     expect_error(encode_program({ {Opcode::Harvest, 0, 2, 0} }), VMError::InvalidSelector, cost);
 
     // Walking off the end of the genome fetches nothing, so it is free.
@@ -267,7 +276,7 @@ void test_harvest_is_limited_per_tick() {
 
     // 8 instructions and maintenance cost 10 energy, harvesting gives at most 5.
     CHECK(simulation.organisms().front().energy == EnergyCosts::InitialEnergy - 10 + 5);
-    CHECK(simulation.environment().available_energy() == 1000 + 10 - 5);
+    CHECK(cell_energy(simulation) == 1000 + 10 - 5);
 }
 
 void test_harvest_limit_is_per_pool() {
@@ -281,8 +290,8 @@ void test_harvest_limit_is_per_pool() {
 
     simulation.tick();
 
-    CHECK(simulation.environment(ResourceType::Light).available_energy() == 995);
-    CHECK(simulation.environment(ResourceType::Chemical).available_energy() == 997);
+    CHECK(cell_energy(simulation) == 995);
+    CHECK(cell_energy(simulation, ResourceType::Chemical) == 997);
     CHECK(simulation.statistics().energy_harvested[0] == 5);
     CHECK(simulation.statistics().energy_harvested[1] == 3);
 
@@ -321,10 +330,10 @@ void test_simulation_follows_schedule() {
 
     simulation.tick();
     simulation.tick();
-    CHECK(simulation.environment().available_energy() == 20);
+    CHECK(cell_energy(simulation) == 20);
 
     simulation.tick();
-    CHECK(simulation.environment().available_energy() == 70);
+    CHECK(cell_energy(simulation) == 70);
 }
 
 void test_replication() {
@@ -400,7 +409,7 @@ void test_death_at_maximum_age_returns_energy() {
     CHECK(simulation.organisms().empty());
 
     // 100 - 2 maintenance - 1 HALT - 2 maintenance = 95, half of it is returned (rounded down).
-    CHECK(simulation.environment().available_energy() == 47);
+    CHECK(cell_energy(simulation) == 47);
 }
 
 void test_same_start_gives_same_result() {
@@ -423,7 +432,7 @@ void test_same_start_gives_same_result() {
     const auto second = run();
 
     CHECK(first.organisms().size() == second.organisms().size());
-    CHECK(first.environment().available_energy() == second.environment().available_energy());
+    CHECK(cell_energy(first) == cell_energy(second));
     for (std::size_t i = 0; i < first.organisms().size(); ++i) {
         CHECK(first.organisms()[i].id == second.organisms()[i].id);
         CHECK(first.organisms()[i].energy == second.organisms()[i].energy);
@@ -715,6 +724,444 @@ void test_csv_row_matches_header() {
         == std::count(row_text.begin(), row_text.end(), ','));
 }
 
+// ---- World ----
+
+constexpr auto SenseNorth = 1;
+constexpr auto SenseEast = 2;
+
+// A world of the given size where every cell has the same pools.
+World make_world(std::uint16_t width, std::uint16_t height, std::uint64_t light = 0, std::uint32_t light_rate = 0) {
+    return World(width, height, Environment{ light, 1000, light_rate, 10 }, Environment{ 0, 1, 0, 0 });
+}
+
+void test_world_geometry() {
+    const auto world = make_world(3, 2);
+
+    CHECK(world.contains({ 2, 1 }) && !world.contains({ 3, 0 }) && !world.contains({ 0, 2 }));
+
+    // y grows to the south, so North is y - 1.
+    CHECK(world.neighbor({ 1, 1 }, Direction::North) == Position(1, 0));
+    CHECK(world.neighbor({ 1, 0 }, Direction::South) == Position(1, 1));
+    CHECK(world.neighbor({ 1, 0 }, Direction::East) == Position(2, 0));
+    CHECK(world.neighbor({ 1, 0 }, Direction::West) == Position(0, 0));
+
+    CHECK(!world.neighbor({ 0, 0 }, Direction::North));
+    CHECK(!world.neighbor({ 0, 0 }, Direction::West));
+    CHECK(!world.neighbor({ 2, 1 }, Direction::East));
+    CHECK(!world.neighbor({ 2, 1 }, Direction::South));
+}
+
+void test_world_cells() {
+    auto world = make_world(3, 2, 10);
+    world.cell(ResourceType::Light, { 2, 1 }) = Environment{ 50, 1000, 0, 10 };
+
+    CHECK(world.cell(ResourceType::Light, { 0, 0 }).available_energy() == 10);
+    CHECK(world.cell(ResourceType::Light, { 2, 1 }).available_energy() == 50);
+    CHECK(world.total_energy(ResourceType::Light) == 5 * 10 + 50);
+    CHECK(world.total_energy(ResourceType::Chemical) == 0);
+
+    bool out_of_range = false;
+    try {
+        world.cell(ResourceType::Light, { 3, 0 });
+    } catch (const std::out_of_range&) {
+        out_of_range = true;
+    }
+    CHECK(out_of_range);
+
+    bool rejected = false;
+    try {
+        make_world(0, 5);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    CHECK(rejected);
+}
+
+void test_move_and_sense_with_direction() {
+    auto organism = make_organism(encode_program({
+        {Opcode::Move, static_cast<std::uint8_t>(Direction::South), 0, 0},
+        {Opcode::Move, 8, 0, 0},
+    }));
+
+    const auto move = step(organism);
+    CHECK(move.action == VMAction::Move && move.move == MoveMode::South);
+    CHECK(organism.energy == EnergyCosts::InitialEnergy - EnergyCosts::InstructionExecution);
+
+    step(organism);
+    CHECK(organism.state.error == VMError::InvalidSelector);
+
+    auto looking = make_organism(encode_program({
+        {Opcode::Sense, 0, SenseLight, SenseNorth},
+        {Opcode::Sense, 1, SenseLight, SenseEast},
+        {Opcode::Sense, 2, SenseLight, 0},
+        {Opcode::Sense, 3, SenseLight, 5},
+    }));
+    VMContext context;
+    context.energy[static_cast<std::size_t>(ResourceType::Light)] = { 7, 11, 22, 0, 0 };
+
+    for (int i = 0; i < 3; ++i) {
+        VirtualMachine{}.step(looking, context);
+    }
+    CHECK(looking.state.registers[0] == 11);
+    CHECK(looking.state.registers[1] == 22);
+    CHECK(looking.state.registers[2] == 7);
+
+    VirtualMachine{}.step(looking, context);
+    CHECK(looking.state.error == VMError::InvalidSelector);
+}
+
+void test_move_changes_cell_and_costs_energy() {
+    Simulation simulation({}, make_world(3, 1));
+    simulation.add_organism(encode_program({
+        {Opcode::Move, static_cast<std::uint8_t>(Direction::East), 0, 0},
+        {Opcode::Halt, 0, 0, 0},
+    }), { 1, 0 });
+
+    simulation.tick();
+
+    const auto& organism = simulation.organisms().front();
+    CHECK(organism.position == Position(2, 0));
+    CHECK(organism.energy == EnergyCosts::InitialEnergy - EnergyCosts::Maintenance
+        - 2 * EnergyCosts::InstructionExecution - EnergyCosts::Migration);
+
+    // East of x = 2 is the edge of the world: the organism stays and does not pay for the move.
+    Simulation blocked({}, make_world(3, 1));
+    blocked.add_organism(encode_program({
+        {Opcode::Move, static_cast<std::uint8_t>(Direction::East), 0, 0},
+        {Opcode::Halt, 0, 0, 0},
+    }), { 2, 0 });
+
+    blocked.tick();
+    CHECK(blocked.organisms().front().position == Position(2, 0));
+    CHECK(blocked.organisms().front().energy
+        == EnergyCosts::InitialEnergy - EnergyCosts::Maintenance - 2 * EnergyCosts::InstructionExecution);
+}
+
+void test_cells_have_separate_energy() {
+    auto world = make_world(2, 1);
+    world.cell(ResourceType::Light, { 1, 0 }) = Environment{ 500, 1000, 0, 5 };
+
+    Simulation simulation({}, world);
+    simulation.add_organism(encode_program({
+        {Opcode::Load, 0, 100, 0},
+        {Opcode::Harvest, 0, 0, 0},
+        {Opcode::Sense, 1, SenseLight, SenseEast},
+        {Opcode::Halt, 0, 0, 0},
+    }), { 1, 0 });
+
+    simulation.tick();
+
+    CHECK(simulation.world().cell(ResourceType::Light, { 1, 0 }).available_energy() == 495);
+    CHECK(simulation.world().cell(ResourceType::Light, { 0, 0 }).available_energy() == 0);
+
+    // The east neighbor of the last column does not exist.
+    CHECK(simulation.organisms().front().state.registers[1] == 0);
+
+    // An organism on the empty cell next to it sees the energy of the rich cell.
+    Simulation neighbor({}, world);
+    neighbor.add_organism(encode_program({
+        {Opcode::Sense, 0, SenseLight, SenseEast},
+        {Opcode::Halt, 0, 0, 0},
+    }), { 0, 0 });
+    neighbor.tick();
+    CHECK(neighbor.organisms().front().state.registers[0] == 500);
+}
+
+void test_offspring_and_returned_energy_stay_in_the_cell() {
+    SimulationConfig config;
+    config.maximum_age = 2;
+    Simulation simulation(config, make_world(2, 1, 0, 0));
+    simulation.add_organism(encode_program({
+        {Opcode::Replicate, 0, 0, 0},
+        {Opcode::Halt, 0, 0, 0},
+    }), { 1, 0 });
+
+    simulation.tick();
+    CHECK(simulation.organisms().size() == 2);
+    CHECK(simulation.organisms()[1].position == Position(1, 0));
+
+    // The parent dies of old age and returns half of its energy to its own cell only.
+    simulation.tick();
+    CHECK(simulation.world().cell(ResourceType::Light, { 0, 0 }).available_energy() == 0);
+    CHECK(simulation.world().cell(ResourceType::Light, { 1, 0 }).available_energy() > 0);
+}
+
+void test_organism_must_be_added_inside_the_world() {
+    Simulation simulation({}, make_world(2, 2));
+    simulation.add_organism(encode_program({ {Opcode::Halt, 0, 0, 0} }), { 1, 1 });
+
+    bool rejected = false;
+    try {
+        simulation.add_organism(encode_program({ {Opcode::Halt, 0, 0, 0} }), { 2, 0 });
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    CHECK(rejected);
+}
+
+void test_schedule_applies_to_every_cell() {
+    Simulation simulation({}, make_world(2, 1, 0, 1));
+    simulation.set_schedule(ResourceType::Light, EnvironmentScheduler({ { 0, 5, 0 } }));
+
+    simulation.tick();
+
+    CHECK(simulation.world().cell(ResourceType::Light, { 0, 0 }).available_energy() == 5);
+    CHECK(simulation.world().cell(ResourceType::Light, { 1, 0 }).available_energy() == 5);
+}
+
+void test_climber_steps_towards_more_light() {
+    auto world = make_world(3, 1);
+    world.cell(ResourceType::Light, { 2, 0 }) = Environment{ 200, 1000, 0, 10 };
+
+    Simulation simulation({}, world);
+    simulation.add_organism(make_climber(), { 1, 0 });
+    simulation.tick();
+    CHECK(simulation.organisms().front().position == Position(2, 0));
+
+    // In a rich cell the climber stays and eats; in a poor cell with nothing richer around it stays too.
+    Simulation flat({}, make_world(3, 1, 100));
+    flat.add_organism(make_climber(), { 1, 0 });
+    flat.tick();
+    CHECK(flat.organisms().front().position == Position(1, 0));
+
+    Simulation poor({}, make_world(3, 1, 5));
+    poor.add_organism(make_climber(), { 1, 0 });
+    poor.tick();
+    CHECK(poor.organisms().front().position == Position(1, 0));
+}
+
+// ---- Hunters, parasites and wandering ----
+
+constexpr auto SenseCrowd = static_cast<std::uint8_t>(SenseTarget::Crowd);
+
+const Genome idle = encode_program({ {Opcode::Halt, 0, 0, 0} });
+
+// Sleeps after every action, so that it acts once per tick.
+Genome attacker_program(Opcode steal) {
+    return encode_program({ {steal, 0, 0, 0}, {Opcode::Sleep, 0, 0, 0}, {Opcode::Jmp, 0, 0, 0} });
+}
+
+void test_attack_and_leech_actions_and_crowd_sense() {
+    auto organism = make_organism(encode_program({
+        {Opcode::Attack, 0, 0, 0},
+        {Opcode::Leech, 0, 0, 0},
+        {Opcode::Sense, 0, SenseCrowd, 1},
+    }));
+
+    CHECK(step(organism).action == VMAction::Attack);
+    CHECK(step(organism).action == VMAction::Leech);
+
+    VMContext context;
+    context.crowd = { 0, 3, 0, 0, 0 };
+    VirtualMachine{}.step(organism, context);
+    CHECK(organism.state.registers[0] == 3);
+}
+
+void test_attack_steals_from_richest_in_cell() {
+    Simulation simulation({}, Environment{ 0, 100, 0, 0 });
+    simulation.add_organism(idle);
+    simulation.add_organism(encode_program({ {Opcode::Attack, 0, 0, 0}, {Opcode::Halt, 0, 0, 0} }));
+
+    simulation.tick();
+
+    const auto& victim = simulation.organisms()[0];
+    const auto& thief = simulation.organisms()[1];
+    constexpr auto base = EnergyCosts::InitialEnergy - EnergyCosts::Maintenance - EnergyCosts::InstructionExecution;
+
+    CHECK(victim.energy == base - EnergyCosts::AttackAmount);
+    // The attacker pays for ATTACK and HALT, and receives AttackGainPercent of the stolen energy.
+    CHECK(thief.energy == base - EnergyCosts::InstructionExecution
+        + EnergyCosts::AttackAmount * EnergyCosts::AttackGainPercent / 100);
+    CHECK(simulation.statistics().energy_stolen == EnergyCosts::AttackAmount);
+    CHECK(simulation.statistics().kills == 0);
+}
+
+void test_steal_happens_once_per_tick_and_only_in_the_same_cell() {
+    Simulation simulation({}, Environment{ 0, 100, 0, 0 });
+    simulation.add_organism(idle);
+    simulation.add_organism(encode_program({
+        {Opcode::Attack, 0, 0, 0}, {Opcode::Attack, 0, 0, 0}, {Opcode::Halt, 0, 0, 0} }));
+    simulation.tick();
+    CHECK(simulation.statistics().energy_stolen == EnergyCosts::AttackAmount);
+
+    Simulation apart({}, make_world(2, 1));
+    apart.add_organism(idle, { 1, 0 });
+    apart.add_organism(encode_program({ {Opcode::Attack, 0, 0, 0}, {Opcode::Halt, 0, 0, 0} }), { 0, 0 });
+    apart.tick();
+    CHECK(apart.statistics().energy_stolen == 0);
+}
+
+void test_attack_can_kill_and_leech_cannot() {
+    Simulation attack({}, Environment{ 0, 100, 0, 0 });
+    attack.add_organism(idle);
+    attack.add_organism(attacker_program(Opcode::Attack));
+    for (int i = 0; i < 5; ++i) {
+        attack.tick();
+    }
+    CHECK(attack.organisms().size() == 1);
+    CHECK(attack.statistics().kills == 1);
+
+    // A leech moves LeechAmount per tick and returns all of it to the leecher.
+    Simulation leech({}, Environment{ 0, 100, 0, 0 });
+    leech.add_organism(idle);
+    leech.add_organism(attacker_program(Opcode::Leech));
+    leech.tick();
+    CHECK(leech.statistics().energy_stolen == EnergyCosts::LeechAmount);
+
+    // The host later dies of maintenance, but the leech never takes its last energy.
+    for (int i = 0; i < 20; ++i) {
+        leech.tick();
+    }
+    CHECK(leech.organisms().size() == 1);
+    CHECK(leech.statistics().kills == 0);
+}
+
+void test_move_modes() {
+    // Random moves are reproducible for a seed and differ between seeds.
+    const auto random_walk = [](std::uint64_t seed) {
+        SimulationConfig config;
+        config.random_seed = seed;
+        Simulation simulation(config, make_world(5, 5));
+        simulation.add_organism(encode_program({
+            {Opcode::Move, static_cast<std::uint8_t>(MoveMode::Random), 0, 0}, {Opcode::Jmp, 0, 0, 0} }), { 2, 2 });
+        simulation.tick();
+        return simulation.organisms().front().position;
+    };
+    CHECK(random_walk(1) == random_walk(1));
+    bool varies = false;
+    for (std::uint64_t seed = 2; seed < 12; ++seed) {
+        varies = varies || !(random_walk(seed) == random_walk(1));
+    }
+    CHECK(varies);
+
+    const auto move_program = [](MoveMode mode) {
+        return encode_program({ {Opcode::Move, static_cast<std::uint8_t>(mode), 0, 0}, {Opcode::Halt, 0, 0, 0} });
+    };
+
+    // TowardLight goes to the richest neighbor, and stays when its own cell is the richest.
+    auto world = make_world(3, 1);
+    world.cell(ResourceType::Light, { 0, 0 }) = Environment{ 5, 1000, 0, 10 };
+    world.cell(ResourceType::Light, { 2, 0 }) = Environment{ 50, 1000, 0, 10 };
+
+    Simulation toward_light({}, world);
+    toward_light.add_organism(move_program(MoveMode::TowardLight), { 1, 0 });
+    toward_light.add_organism(move_program(MoveMode::TowardLight), { 2, 0 });
+    toward_light.tick();
+    CHECK(toward_light.organisms()[0].position == Position(2, 0));
+    CHECK(toward_light.organisms()[1].position == Position(2, 0));
+    // The one that stayed paid only for its instructions, the one that moved also for the step.
+    CHECK(toward_light.organisms()[0].energy + EnergyCosts::Migration == toward_light.organisms()[1].energy);
+
+    World chemical_world(3, 1, Environment{ 0, 100, 0, 10 }, Environment{ 0, 100, 0, 10 });
+    chemical_world.cell(ResourceType::Chemical, { 0, 0 }) = Environment{ 30, 100, 0, 10 };
+    Simulation toward_chemical({}, chemical_world);
+    toward_chemical.add_organism(move_program(MoveMode::TowardChemical), { 1, 0 });
+    toward_chemical.tick();
+    CHECK(toward_chemical.organisms().front().position == Position(0, 0));
+
+    // TowardCrowd goes to the neighbor with more organisms.
+    Simulation toward_crowd({}, make_world(3, 1));
+    toward_crowd.add_organism(move_program(MoveMode::TowardCrowd), { 0, 0 });
+    toward_crowd.add_organism(idle, { 1, 0 });
+    toward_crowd.tick();
+    CHECK(toward_crowd.organisms()[0].position == Position(1, 0));
+
+    // With no organisms around, the step is random: it never stays put on an open map.
+    Simulation searching({}, make_world(3, 3));
+    searching.add_organism(move_program(MoveMode::TowardCrowd), { 1, 1 });
+    searching.tick();
+    CHECK(!(searching.organisms().front().position == Position(1, 1)));
+}
+
+void test_crowd_sense_counts_other_organisms_around() {
+    Simulation simulation({}, make_world(3, 1));
+    simulation.add_organism(encode_program({
+        {Opcode::Sense, 0, SenseCrowd, 0},
+        {Opcode::Sense, 1, SenseCrowd, 2},
+        {Opcode::Sense, 2, SenseCrowd, 4},
+        {Opcode::Halt, 0, 0, 0},
+    }), { 1, 0 });
+    simulation.add_organism(idle, { 1, 0 });
+    simulation.add_organism(idle, { 2, 0 });
+    simulation.add_organism(idle, { 2, 0 });
+
+    simulation.tick();
+
+    // The organism itself is not counted. East of it two organisms share a cell, to the west the cell is empty.
+    const auto& registers = simulation.organisms().front().state.registers;
+    CHECK(registers[0] == 1);
+    CHECK(registers[1] == 2);
+    CHECK(registers[2] == 0);
+}
+
+void test_energy_drops() {
+    const auto layout = [](std::uint64_t seed, std::uint32_t per_tick) {
+        SimulationConfig config;
+        config.random_seed = seed;
+        config.drops[static_cast<std::size_t>(ResourceType::Light)] = { per_tick, 50 };
+        Simulation simulation(config, make_world(4, 4));
+        simulation.tick();
+
+        std::vector<std::uint64_t> energies;
+        for (const auto& cell : simulation.world().cells(ResourceType::Light)) {
+            energies.push_back(cell.available_energy());
+        }
+        return energies;
+    };
+
+    const auto drops = layout(1, 3);
+    CHECK(std::accumulate(drops.begin(), drops.end(), std::uint64_t{ 0 }) == 150);
+    CHECK(drops == layout(1, 3));
+    CHECK(drops != layout(2, 3));
+    CHECK(layout(1, 0) == std::vector<std::uint64_t>(16, 0));
+
+    // Drops use their own random stream: the mutations of a birth are the same with and without them.
+    const auto child_genome = [](std::uint32_t per_tick) {
+        SimulationConfig config;
+        config.mutation = { .probability_ppm = 1'000'000, .mode = MutationMode::ValidOperands };
+        config.drops[0] = { per_tick, 50 };
+        Simulation simulation(config, make_world(2, 2));
+        simulation.add_organism(encode_program({ {Opcode::Replicate, 0, 0, 0}, {Opcode::Halt, 0, 0, 0} }));
+        simulation.tick();
+        return simulation.organisms()[1].genome.instructions;
+    };
+    CHECK(child_genome(0) == child_genome(5));
+}
+
+void test_new_strategies() {
+    // The hunter has no light in its cell, so it first walks to the prey (MOVE TowardCrowd) and attacks it
+    // on the third tick, when it has finished the instructions that did not fit into the first one.
+    Simulation hunt({}, make_world(3, 1));
+    hunt.add_organism(make_hunter(), { 0, 0 });
+    hunt.add_organism(make_farmer(), { 1, 0 });
+    hunt.tick();
+    CHECK(hunt.organisms()[0].position == Position(1, 0));
+    hunt.tick();
+    hunt.tick();
+    CHECK(hunt.statistics().energy_stolen == EnergyCosts::AttackAmount);
+
+    // The parasite drains its host while it eats.
+    Simulation parasite({}, Environment{ 100, 1000, 0, 10 });
+    parasite.add_organism(make_parasite());
+    parasite.add_organism(make_farmer());
+    parasite.tick();
+    CHECK(parasite.statistics().energy_stolen == EnergyCosts::LeechAmount);
+
+    // A wanderer in a cell without light steps to a random neighbor and eats there.
+    Simulation wander({}, make_world(3, 3));
+    wander.add_organism(make_wanderer(), { 1, 1 });
+    wander.tick();
+    CHECK(!(wander.organisms().front().position == Position(1, 1)));
+
+    auto world = make_world(3, 1);
+    world.cell(ResourceType::Light, { 2, 0 }) = Environment{ 200, 1000, 0, 10 };
+    Simulation forage({}, world);
+    forage.add_organism(make_forager(), { 1, 0 });
+    forage.tick();
+    CHECK(forage.organisms().front().position == Position(2, 0));
+    CHECK(forage.statistics().energy_harvested[0] > 0);
+}
+
 // ---- Lineage ----
 
 void test_format_instruction() {
@@ -723,6 +1170,15 @@ void test_format_instruction() {
     CHECK(format_instruction({ Opcode::Add, 0, 1, 2 }) == "ADD R0, R1, R2");
     CHECK(format_instruction({ Opcode::Jlt, 0, 1, 6 }) == "JLT R0, R1, 6");
     CHECK(format_instruction({ Opcode::Sense, 0, SenseChemical, 0 }) == "SENSE R0, ChemicalEnergy");
+    CHECK(format_instruction({ Opcode::Sense, 0, SenseLight, 1 }) == "SENSE R0, LightEnergy, North");
+    CHECK(format_instruction({ Opcode::Sense, 0, SenseLight, 4 }) == "SENSE R0, LightEnergy, West");
+    CHECK(format_instruction({ Opcode::Move, 1, 0, 0 }) == "MOVE East");
+    CHECK(format_instruction({ Opcode::Move, 4, 0, 0 }) == "MOVE Random");
+    CHECK(format_instruction({ Opcode::Move, 7, 0, 0 }) == "MOVE TowardCrowd");
+    CHECK(format_instruction({ Opcode::Attack, 0, 0, 0 }) == "ATTACK");
+    CHECK(format_instruction({ Opcode::Leech, 0, 0, 0 }) == "LEECH");
+    CHECK(format_instruction({ Opcode::Sense, 1, SenseCrowd, 0 }) == "SENSE R1, Crowd");
+    CHECK(format_instruction({ Opcode::Move, 9, 0, 0 }) == "MOVE ?9");
     CHECK(format_instruction({ Opcode::Harvest, 2, 0, 0 }) == "HARVEST R2, Light");
     CHECK(format_instruction({ Opcode::Harvest, 2, 1, 0 }) == "HARVEST R2, Chemical");
     CHECK(format_instruction({ Opcode::Replicate, 0, 0, 0 }) == "REPLICATE");
@@ -848,6 +1304,9 @@ void test_inspector_describes_organism_and_lineage() {
 void test_strategy_index() {
     CHECK(strategy_index(make_farmer()) == 0);
     CHECK(strategy_index(make_chemical_farmer()) == 4);
+    CHECK(strategy_index(make_climber()) == 5);
+    CHECK(strategy_index(make_hunter()) == 8);
+    CHECK(strategy_index(make_parasite()) == 9);
 
     auto mutant = make_farmer();
     mutant.instructions[1] ^= 1;
@@ -870,7 +1329,7 @@ void test_valid_operands_mutation_keeps_opcodes_valid() {
         for (std::size_t n = 0; n < child.instruction_count(); ++n) {
             opcodes_valid = opcodes_valid
                 && static_cast<std::uint8_t>(decode_instruction(child, n).opcode)
-                    <= static_cast<std::uint8_t>(Opcode::Halt);
+                    <= static_cast<std::uint8_t>(Opcode::Leech);
         }
     }
 
@@ -879,26 +1338,34 @@ void test_valid_operands_mutation_keeps_opcodes_valid() {
     CHECK(parent.instructions == parent_copy.instructions);
 }
 
-void test_valid_operands_mutation_keeps_harvest_resource_valid() {
+void test_valid_operands_mutation_keeps_resource_direction_and_look_valid() {
     RandomGenerator random(5);
     const Genome parent{ std::vector<std::uint8_t>(Genome::InstructionSize * Genome::MaxInstructions) };
     const GenomeMutator mutator({ .probability_ppm = 1'000'000, .mode = MutationMode::ValidOperands });
 
     int harvests = 0;
-    bool resources_valid = true;
+    int moves = 0;
+    int senses = 0;
+    bool valid = true;
     for (int i = 0; i < 20; ++i) {
         const auto child = mutator.mutate(parent, random);
         for (std::size_t n = 0; n < child.instruction_count(); ++n) {
             const auto instruction = decode_instruction(child, n);
             if (instruction.opcode == Opcode::Harvest) {
                 ++harvests;
-                resources_valid = resources_valid && instruction.b < ResourceCount;
+                valid = valid && instruction.b < ResourceCount;
+            } else if (instruction.opcode == Opcode::Move) {
+                ++moves;
+                valid = valid && instruction.a < MoveModeCount;
+            } else if (instruction.opcode == Opcode::Sense) {
+                ++senses;
+                valid = valid && instruction.c < SenseLookCount;
             }
         }
     }
 
-    CHECK(harvests > 0);
-    CHECK(resources_valid);
+    CHECK(harvests > 0 && moves > 0 && senses > 0);
+    CHECK(valid);
 }
 
 // Runs mutants of a working program and counts how many of them break the VM.
@@ -941,6 +1408,23 @@ int main() {
     test_harvest_limit_is_per_pool();
     test_scheduler_applies_phase_rates();
     test_simulation_follows_schedule();
+    test_world_geometry();
+    test_world_cells();
+    test_move_and_sense_with_direction();
+    test_move_changes_cell_and_costs_energy();
+    test_cells_have_separate_energy();
+    test_offspring_and_returned_energy_stay_in_the_cell();
+    test_organism_must_be_added_inside_the_world();
+    test_schedule_applies_to_every_cell();
+    test_climber_steps_towards_more_light();
+    test_attack_and_leech_actions_and_crowd_sense();
+    test_attack_steals_from_richest_in_cell();
+    test_steal_happens_once_per_tick_and_only_in_the_same_cell();
+    test_attack_can_kill_and_leech_cannot();
+    test_move_modes();
+    test_crowd_sense_counts_other_organisms_around();
+    test_energy_drops();
+    test_new_strategies();
     test_replication();
     test_replication_respects_population_limit();
     test_sleep_skips_ticks();
@@ -972,7 +1456,7 @@ int main() {
     test_inspector_describes_organism_and_lineage();
     test_strategy_index();
     test_valid_operands_mutation_keeps_opcodes_valid();
-    test_valid_operands_mutation_keeps_harvest_resource_valid();
+    test_valid_operands_mutation_keeps_resource_direction_and_look_valid();
     test_valid_operands_mutants_break_less_often();
 
     if (failures == 0) {

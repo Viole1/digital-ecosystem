@@ -54,6 +54,7 @@ std::string inspect_organism(
     text << "ORGANISM #" << organism.id << '\n'
          << "Generation: " << organism.generation << '\n'
          << "Parent: " << (organism.parent_id == 0 ? "none" : "#" + std::to_string(organism.parent_id)) << '\n'
+         << "Position: (" << organism.position.x << ", " << organism.position.y << ")\n"
          << "Age: " << organism.age << '\n'
          << "Energy: " << organism.energy << " / " << EnergyCosts::MaximumEnergy << '\n'
          << "Offspring: " << organism.offspring << '\n'

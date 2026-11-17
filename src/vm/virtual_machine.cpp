@@ -22,30 +22,35 @@ bool is_address(const Genome& genome, std::uint8_t address) {
 }
 
 std::int32_t sense(
-	SenseTarget target,
+	const Instruction& instruction,
 	const Organism& organism,
 	const VMContext& context
 ) {
 	constexpr std::uint64_t max_value = std::numeric_limits<std::int32_t>::max();
 
-	switch (target) {
+	const auto energy = [&](ResourceType type) {
+		const auto value = context.energy[static_cast<std::size_t>(type)][instruction.c];
+		return static_cast<std::int32_t>(std::min(value, max_value));
+	};
+
+	switch (static_cast<SenseTarget>(instruction.b)) {
 	case SenseTarget::OwnEnergy:
 		return static_cast<std::int32_t>(organism.energy);
 	case SenseTarget::Age:
 		return static_cast<std::int32_t>(std::min<std::uint64_t>(organism.age, max_value));
 	case SenseTarget::LightEnergy:
-		return static_cast<std::int32_t>(
-			std::min(context.resource_energy[static_cast<std::size_t>(ResourceType::Light)], max_value));
+		return energy(ResourceType::Light);
 	case SenseTarget::ChemicalEnergy:
-		return static_cast<std::int32_t>(
-			std::min(context.resource_energy[static_cast<std::size_t>(ResourceType::Chemical)], max_value));
+		return energy(ResourceType::Chemical);
+	case SenseTarget::Crowd:
+		return static_cast<std::int32_t>(std::min(context.crowd[instruction.c], max_value));
 	}
 
 	return 0;
 }
 
 bool is_sense_target(std::uint8_t selector) {
-	return selector <= static_cast<std::uint8_t>(SenseTarget::ChemicalEnergy);
+	return selector <= static_cast<std::uint8_t>(SenseTarget::Crowd);
 }
 
 VMStepResult execute(
@@ -124,10 +129,10 @@ VMStepResult execute(
 		if (!is_register(instruction.a)) {
 			return fail(state, VMError::InvalidRegister);
 		}
-		if (!is_sense_target(instruction.b)) {
+		if (!is_sense_target(instruction.b) || instruction.c >= SenseLookCount) {
 			return fail(state, VMError::InvalidSelector);
 		}
-		registers[instruction.a] = sense(static_cast<SenseTarget>(instruction.b), organism, context);
+		registers[instruction.a] = sense(instruction, organism, context);
 		break;
 
 	case Opcode::Harvest: {
@@ -160,6 +165,21 @@ VMStepResult execute(
 	case Opcode::Halt:
 		state.status = VMStatus::Halted;
 		return {};
+
+	case Opcode::Move:
+		if (instruction.a >= MoveModeCount) {
+			return fail(state, VMError::InvalidSelector);
+		}
+		++state.instruction_pointer;
+		return { .action = VMAction::Move, .move = static_cast<MoveMode>(instruction.a) };
+
+	case Opcode::Attack:
+		++state.instruction_pointer;
+		return { VMAction::Attack };
+
+	case Opcode::Leech:
+		++state.instruction_pointer;
+		return { VMAction::Leech };
 
 	default:
 		return fail(state, VMError::UnknownOpcode);

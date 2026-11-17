@@ -9,8 +9,8 @@ PopulationSnapshot take_snapshot(const Simulation& simulation) {
     PopulationSnapshot snapshot;
     snapshot.tick = simulation.current_tick();
     snapshot.population = simulation.organisms().size();
-    snapshot.light_energy = simulation.environment(ResourceType::Light).available_energy();
-    snapshot.chemical_energy = simulation.environment(ResourceType::Chemical).available_energy();
+    snapshot.light_energy = simulation.world().total_energy(ResourceType::Light);
+    snapshot.chemical_energy = simulation.world().total_energy(ResourceType::Chemical);
     snapshot.totals = simulation.statistics();
 
     // How many organisms carry each distinct genome.
