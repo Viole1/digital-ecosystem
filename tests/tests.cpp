@@ -2,9 +2,12 @@
 #include "analytics/lineage_tracker.hpp"
 #include "analytics/organism_inspector.hpp"
 #include "core/energy_costs.hpp"
+#include "experiments/scenarios.hpp"
 #include "experiments/strategies.hpp"
 #include "genetics/genome_diff.hpp"
+#include "genetics/genome_edit.hpp"
 #include "genetics/genome_mutator.hpp"
+#include "persistence/replay.hpp"
 #include "simulation/simulation.hpp"
 #include "vm/disassembler.hpp"
 #include "vm/virtual_machine.hpp"
@@ -1198,16 +1201,34 @@ void test_diff_genomes() {
     const auto changes = diff_genomes(parent, child);
     CHECK(changes.size() == 1);
     CHECK(changes[0].index == 1);
+    CHECK(changes[0].kind == GenomeChange::Kind::Changed);
     CHECK((changes[0].before == Instruction{ Opcode::Harvest, 2, 0, 0 }));
     CHECK((changes[0].after == Instruction{ Opcode::Harvest, 2, 1, 0 }));
+}
 
-    bool rejected = false;
-    try {
-        diff_genomes(parent, encode_program({ {Opcode::Nop, 0, 0, 0} }));
-    } catch (const std::invalid_argument&) {
-        rejected = true;
-    }
-    CHECK(rejected);
+void test_diff_genomes_of_different_length() {
+    const auto parent = encode_program({ {Opcode::Nop, 0, 0, 0}, {Opcode::Harvest, 2, 0, 0}, {Opcode::Halt, 0, 0, 0} });
+    const auto longer = encode_program({
+        {Opcode::Nop, 0, 0, 0}, {Opcode::Sleep, 1, 0, 0}, {Opcode::Harvest, 2, 0, 0}, {Opcode::Halt, 0, 0, 0} });
+
+    // One inserted instruction is one change, not a change of everything after it.
+    const auto inserted = diff_genomes(parent, longer);
+    CHECK(inserted.size() == 1);
+    CHECK(inserted[0].kind == GenomeChange::Kind::Inserted && inserted[0].index == 1);
+    CHECK((inserted[0].after == Instruction{ Opcode::Sleep, 1, 0, 0 }));
+
+    const auto deleted = diff_genomes(longer, parent);
+    CHECK(deleted.size() == 1);
+    CHECK(deleted[0].kind == GenomeChange::Kind::Deleted && deleted[0].index == 1);
+    CHECK((deleted[0].before == Instruction{ Opcode::Sleep, 1, 0, 0 }));
+
+    // An insertion together with a change of another instruction.
+    const auto both = encode_program({
+        {Opcode::Nop, 0, 0, 0}, {Opcode::Sleep, 1, 0, 0}, {Opcode::Harvest, 2, 1, 0}, {Opcode::Halt, 0, 0, 0} });
+    const auto mixed = diff_genomes(parent, both);
+    CHECK(mixed.size() == 2);
+    CHECK(mixed[0].kind == GenomeChange::Kind::Inserted);
+    CHECK(mixed[1].kind == GenomeChange::Kind::Changed && mixed[1].index == 2);
 }
 
 const Genome replicator = encode_program({ {Opcode::Replicate, 0, 0, 0}, {Opcode::Halt, 0, 0, 0} });
@@ -1389,6 +1410,320 @@ void test_valid_operands_mutants_break_less_often() {
         < count_broken_mutants(MutationMode::ByteReplacement));
 }
 
+// ---- Structural mutations ----
+
+void test_insert_and_delete_instruction_keep_jumps_working() {
+    const auto original = encode_program({
+        {Opcode::Jmp, 2, 0, 0}, {Opcode::Nop, 0, 0, 0}, {Opcode::Jlt, 0, 1, 1}, {Opcode::Halt, 0, 0, 0} });
+    auto genome = original;
+
+    // Both jumps still lead to the same instructions as before.
+    insert_instruction(genome, 1, { Opcode::Sleep, 0, 0, 0 });
+    CHECK(genome.instruction_count() == 5);
+    CHECK((decode_instruction(genome, 0) == Instruction{ Opcode::Jmp, 3, 0, 0 }));
+    CHECK((decode_instruction(genome, 1) == Instruction{ Opcode::Sleep, 0, 0, 0 }));
+    CHECK((decode_instruction(genome, 3) == Instruction{ Opcode::Jlt, 0, 1, 2 }));
+
+    // Deleting it again gives back the original program.
+    delete_instruction(genome, 1);
+    CHECK(genome.instructions == original.instructions);
+
+    // The inserted instruction keeps its own target.
+    insert_instruction(genome, 0, { Opcode::Jmp, 0, 0, 0 });
+    CHECK((decode_instruction(genome, 0) == Instruction{ Opcode::Jmp, 0, 0, 0 }));
+    CHECK((decode_instruction(genome, 1) == Instruction{ Opcode::Jmp, 3, 0, 0 }));
+
+    // Appending moves no targets.
+    auto appended = original;
+    insert_instruction(appended, 4, { Opcode::Nop, 0, 0, 0 });
+    CHECK((decode_instruction(appended, 0) == Instruction{ Opcode::Jmp, 2, 0, 0 }));
+}
+
+void test_delete_instruction_that_is_a_jump_target() {
+    // A jump to the deleted instruction now leads to the one that followed it.
+    auto genome = encode_program({ {Opcode::Jmp, 1, 0, 0}, {Opcode::Nop, 0, 0, 0}, {Opcode::Halt, 0, 0, 0} });
+    delete_instruction(genome, 1);
+    CHECK((decode_instruction(genome, 0) == Instruction{ Opcode::Jmp, 1, 0, 0 }));
+    CHECK((decode_instruction(genome, 1) == Instruction{ Opcode::Halt, 0, 0, 0 }));
+
+    // If it was the last instruction, the jump leads to the new last one.
+    auto last = encode_program({ {Opcode::Jmp, 2, 0, 0}, {Opcode::Nop, 0, 0, 0}, {Opcode::Halt, 0, 0, 0} });
+    delete_instruction(last, 2);
+    CHECK((decode_instruction(last, 0) == Instruction{ Opcode::Jmp, 1, 0, 0 }));
+}
+
+void test_structural_edits_reject_impossible_requests() {
+    const auto throws = [](auto edit) {
+        try {
+            edit();
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+
+    auto single = encode_program({ {Opcode::Nop, 0, 0, 0} });
+    CHECK(throws([&] { delete_instruction(single, 0); }));
+    CHECK(throws([&] { insert_instruction(single, 2, { Opcode::Nop, 0, 0, 0 }); }));
+    CHECK(throws([&] { delete_instruction(single, 1); }));
+
+    Genome full{ std::vector<std::uint8_t>(Genome::InstructionSize * Genome::MaxInstructions) };
+    CHECK(throws([&] { insert_instruction(full, 0, { Opcode::Nop, 0, 0, 0 }); }));
+}
+
+void test_structural_mutations_change_the_length() {
+    const auto parent = make_test_genome();
+    const auto length = parent.instruction_count();
+    RandomGenerator random(1);
+
+    const GenomeMutator insertion({ .probability_ppm = 0, .mode = MutationMode::ValidOperands, .insertion_ppm = 1'000'000 });
+    const GenomeMutator deletion({ .probability_ppm = 0, .mode = MutationMode::ValidOperands, .deletion_ppm = 1'000'000 });
+    const GenomeMutator both({ .probability_ppm = 0, .mode = MutationMode::ValidOperands,
+                               .insertion_ppm = 1'000'000, .deletion_ppm = 1'000'000 });
+
+    CHECK(insertion.mutate(parent, random).instruction_count() == length + 1);
+    CHECK(deletion.mutate(parent, random).instruction_count() == length - 1);
+    CHECK(both.mutate(parent, random).instruction_count() == length);
+
+    // Neither the parent nor the validity of the child suffers, however often it happens.
+    bool valid = true;
+    for (int i = 0; i < 100; ++i) {
+        valid = valid && insertion.mutate(parent, random).is_valid() && deletion.mutate(parent, random).is_valid();
+    }
+    CHECK(valid);
+    CHECK(parent.instruction_count() == length);
+
+    // Repeated insertions stop at the maximum length, repeated deletions at one instruction.
+    auto growing = parent;
+    auto shrinking = parent;
+    for (int i = 0; i < 200; ++i) {
+        growing = insertion.mutate(growing, random);
+        shrinking = deletion.mutate(shrinking, random);
+    }
+    CHECK(growing.instruction_count() == Genome::MaxInstructions);
+    CHECK(shrinking.instruction_count() == 1);
+
+    bool rejected = false;
+    try {
+        GenomeMutator({ .insertion_ppm = 1'000'001 });
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    CHECK(rejected);
+}
+
+void test_structural_mutations_are_off_by_default() {
+    // Without structural mutations a birth uses exactly the random numbers of the point mutations:
+    // one draw for every opcode and operand, that is 4 per instruction. Experiments from before
+    // structural mutations existed therefore give the same results.
+    const auto parent = make_test_genome();
+    RandomGenerator used_by_mutator(7);
+    RandomGenerator counted(7);
+
+    const GenomeMutator mutator({ .probability_ppm = 0, .mode = MutationMode::ValidOperands });
+    CHECK(mutator.mutate(parent, used_by_mutator).instructions == parent.instructions);
+
+    for (std::size_t i = 0; i < parent.instruction_count() * 4; ++i) {
+        counted.next_below(MutationConfig::MaxProbabilityPpm);
+    }
+    CHECK(used_by_mutator.state() == counted.state());
+}
+
+void test_inspector_shows_insertions_and_deletions() {
+    LineageTracker lineage;
+    lineage.on_organism_born({ .id = 1, .parent_id = 0, .generation = 0, .tick = 0, .changes = {} });
+    lineage.on_organism_born({ .id = 2, .parent_id = 1, .generation = 1, .tick = 5, .changes = {
+        { 1, {}, { Opcode::Sleep, 1, 0, 0 }, GenomeChange::Kind::Inserted },
+        { 2, { Opcode::Halt, 0, 0, 0 }, {}, GenomeChange::Kind::Deleted } } });
+
+    auto organism = make_organism(encode_program({ {Opcode::Nop, 0, 0, 0} }));
+    organism.id = 2;
+    organism.parent_id = 1;
+    organism.generation = 1;
+
+    const auto text = inspect_organism(organism, lineage);
+    CHECK(text.find("Gen 1: +01 SLEEP 1") != std::string::npos);
+    CHECK(text.find("Gen 1: -02 HALT") != std::string::npos);
+}
+
+// ---- Snapshots and replays ----
+
+// The text of a snapshot: two snapshots are the same state exactly when their texts are the same.
+std::string snapshot_text(const Snapshot& snapshot) {
+    std::ostringstream text;
+    write_snapshot(text, snapshot);
+    return text.str();
+}
+
+Snapshot read_text(const std::string& text) {
+    std::istringstream in(text);
+    return read_snapshot(in);
+}
+
+Snapshot advance(Snapshot snapshot, int ticks) {
+    Simulation simulation(std::move(snapshot.simulation));
+    LineageTracker lineage(std::move(snapshot.lineage));
+    simulation.add_observer(lineage);
+
+    for (int i = 0; i < ticks; ++i) {
+        simulation.tick();
+    }
+    return make_snapshot(simulation, lineage);
+}
+
+bool rejects_snapshot(const std::string& text) {
+    try {
+        read_text(text);
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+void test_random_generator_state_continues_the_sequence() {
+    RandomGenerator first(5);
+    first.next();
+    first.next();
+
+    RandomGenerator second(first.state());
+    CHECK(first.next() == second.next());
+    CHECK(first.next_below(100) == second.next_below(100));
+}
+
+void test_snapshot_round_trip_and_continuation() {
+    // A world with everything that is saved: different cells, a schedule, drops, mutations of all kinds,
+    // moves, attacks, births and deaths.
+    const auto start = make_demo_snapshot();
+    const auto saved = advance(start, 200);
+    const auto text = snapshot_text(saved);
+
+    // Reading and writing again gives the same text.
+    const auto loaded = read_text(text);
+    CHECK(snapshot_text(loaded) == text);
+
+    // Loading a snapshot and running on is the same as running without stopping.
+    CHECK(snapshot_text(advance(loaded, 100)) == snapshot_text(advance(start, 300)));
+    CHECK(snapshot_text(advance(saved, 100)) == snapshot_text(advance(start, 300)));
+
+    // The demo state is rich enough to make that meaningful.
+    CHECK(!loaded.simulation.organisms.empty());
+    CHECK(loaded.lineage.size() > 24);
+    CHECK(loaded.simulation.current_tick == 200);
+}
+
+void test_snapshot_keeps_schedules_and_pending_requests() {
+    auto world = make_world(3, 2, 10, 1);
+    world.cell(ResourceType::Chemical, { 2, 1 }) = Environment{ 7, 50, 3, 2 };
+
+    Simulation simulation({}, world);
+    simulation.set_schedule(ResourceType::Light, EnvironmentScheduler({ { 0, 5, 1 }, { 40, 2, 9 } }));
+    simulation.add_organism(replicator, { 2, 1 });
+    simulation.tick();
+    CHECK(simulation.request_replication(1));
+
+    LineageTracker lineage;
+    const auto text = snapshot_text(make_snapshot(simulation, lineage));
+    const auto loaded = read_text(text);
+
+    CHECK(loaded.simulation.replication_requests.size() == 1);
+    CHECK(loaded.simulation.schedulers[0].phases().size() == 2);
+    CHECK(loaded.simulation.schedulers[0].phases()[1].start_tick == 40);
+    CHECK(loaded.simulation.world.cell(ResourceType::Chemical, { 2, 1 }).maximum_energy() == 50);
+    CHECK(snapshot_text(loaded) == text);
+}
+
+void test_damaged_snapshots_are_rejected() {
+    const auto text = snapshot_text(advance(make_demo_snapshot(), 5));
+
+    CHECK(rejects_snapshot(""));
+    CHECK(rejects_snapshot("not a snapshot"));
+    CHECK(rejects_snapshot("digital-ecosystem-snapshot 2\n"));
+    CHECK(rejects_snapshot(text.substr(0, text.size() / 2)));        // cut off
+    CHECK(rejects_snapshot(text.substr(0, text.size() - 4)));        // the "end" is missing
+
+    const auto replace = [&](const std::string& from, const std::string& to) {
+        auto copy = text;
+        const auto at = copy.find(from);
+        copy.replace(at, from.size(), to);
+        return copy;
+    };
+
+    CHECK(rejects_snapshot(replace("world 24 16", "world 0 16")));        // an empty world
+    CHECK(rejects_snapshot(replace("config 100", "config -100")));        // a negative number
+    CHECK(rejects_snapshot(replace("config 100", "config 0")));           // an impossible configuration
+    CHECK(rejects_snapshot(replace("mutation 5000 1", "mutation 5000 7"))); // an unknown mutation mode
+
+    // An odd number of hex digits in the genome of the first organism: "id parent genome ...".
+    const auto first_organism = text.find('\n', text.find("\norganisms ") + 1) + 1;
+    const auto genome_start = text.find(' ', text.find(' ', first_organism) + 1) + 1;
+    auto damaged = text;
+    damaged.insert(genome_start, "0");
+    CHECK(rejects_snapshot(damaged));
+}
+
+void test_simulation_rejects_inconsistent_state() {
+    const auto good = advance(make_demo_snapshot(), 10).simulation;
+
+    const auto rejects = [](SimulationState state) {
+        try {
+            Simulation simulation(std::move(state));
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+
+    CHECK(!rejects(good));
+
+    auto duplicated = good;
+    duplicated.organisms.push_back(duplicated.organisms.front());
+    CHECK(rejects(duplicated));
+
+    auto outside = good;
+    outside.organisms.front().position = { 1000, 1000 };
+    CHECK(rejects(outside));
+
+    auto unknown_id = good;
+    unknown_id.next_organism_id = 1;
+    CHECK(rejects(unknown_id));
+
+    auto broken_genome = good;
+    broken_genome.organisms.front().genome.instructions.pop_back();
+    CHECK(rejects(broken_genome));
+}
+
+void test_replay_reproduces_the_experiment() {
+    const auto replay = record_replay(make_demo_snapshot(), 150);
+    CHECK(replay.ticks == 150);
+
+    const auto result = play_replay(replay);
+    CHECK(result.matches);
+    CHECK(result.final_hash == replay.final_hash);
+    CHECK(result.final.simulation.current_tick == 150);
+
+    // The same after a trip through a file.
+    std::ostringstream file;
+    write_replay(file, replay);
+    std::istringstream in(file.str());
+    const auto read_back = read_replay(in);
+    CHECK(read_back.ticks == 150 && read_back.final_hash == replay.final_hash);
+    CHECK(play_replay(read_back).matches);
+
+    // A different fingerprint is a mismatch, which is how a changed program shows up.
+    auto tampered = replay;
+    tampered.final_hash += 1;
+    CHECK(!play_replay(tampered).matches);
+
+    bool rejected = false;
+    try {
+        std::istringstream garbage("hello");
+        read_replay(garbage);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    CHECK(rejected);
+}
+
 } // namespace
 
 int main() {
@@ -1450,11 +1785,26 @@ int main() {
     test_csv_row_matches_header();
     test_format_instruction();
     test_diff_genomes();
+    test_diff_genomes_of_different_length();
     test_lineage_records_births_and_mutations();
     test_lineage_without_mutations_and_deaths();
     test_lineage_csv();
     test_inspector_describes_organism_and_lineage();
     test_strategy_index();
+
+    test_insert_and_delete_instruction_keep_jumps_working();
+    test_delete_instruction_that_is_a_jump_target();
+    test_structural_edits_reject_impossible_requests();
+    test_structural_mutations_change_the_length();
+    test_structural_mutations_are_off_by_default();
+    test_inspector_shows_insertions_and_deletions();
+
+    test_random_generator_state_continues_the_sequence();
+    test_snapshot_round_trip_and_continuation();
+    test_snapshot_keeps_schedules_and_pending_requests();
+    test_damaged_snapshots_are_rejected();
+    test_simulation_rejects_inconsistent_state();
+    test_replay_reproduces_the_experiment();
     test_valid_operands_mutation_keeps_opcodes_valid();
     test_valid_operands_mutation_keeps_resource_direction_and_look_valid();
     test_valid_operands_mutants_break_less_often();

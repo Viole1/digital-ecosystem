@@ -10,9 +10,13 @@ add_library(DigitalEcosystemCore
     src/core/environment_scheduler.cpp
     src/core/organism.cpp
     src/core/world.cpp
+    src/experiments/scenarios.cpp
     src/experiments/strategies.cpp
     src/genetics/genome_diff.cpp
+    src/genetics/genome_edit.cpp
     src/genetics/genome_mutator.cpp
+    src/persistence/replay.cpp
+    src/persistence/snapshot.cpp
     src/simulation/simulation.cpp
     src/vm/disassembler.cpp
     src/vm/instruction.cpp
@@ -38,6 +42,17 @@ add_executable(DigitalEcosystemExperiments
 )
 
 target_link_libraries(DigitalEcosystemExperiments PRIVATE
+    DigitalEcosystemCore
+)
+
+# The command line tool is called "ecosystem": ecosystem save|load|record|replay
+add_executable(DigitalEcosystemCli
+    src/cli/main.cpp
+)
+
+set_target_properties(DigitalEcosystemCli PROPERTIES OUTPUT_NAME ecosystem)
+
+target_link_libraries(DigitalEcosystemCli PRIVATE
     DigitalEcosystemCore
 )
 

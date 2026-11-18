@@ -1,6 +1,7 @@
 #include "genetics/genome_mutator.hpp"
 #include "core/position.hpp"
 #include "core/resource.hpp"
+#include "genetics/genome_edit.hpp"
 #include "vm/instruction.hpp"
 #include "vm/vm_state.hpp"
 
@@ -50,12 +51,25 @@ std::uint8_t other_opcode(std::uint8_t current, RandomGenerator& random) {
     return static_cast<std::uint8_t>(value >= current ? value + 1 : value);
 }
 
+// A random valid instruction for a genome of `instruction_count` instructions.
+// Draws the opcode first and then the operands, in the order a, b, c.
+Instruction random_instruction(std::uint32_t instruction_count, RandomGenerator& random) {
+    Instruction instruction;
+    instruction.opcode = static_cast<Opcode>(random.next_below(OpcodeCount));
+    instruction.a = static_cast<std::uint8_t>(random.next_below(operand_range(instruction.opcode, 0, instruction_count)));
+    instruction.b = static_cast<std::uint8_t>(random.next_below(operand_range(instruction.opcode, 1, instruction_count)));
+    instruction.c = static_cast<std::uint8_t>(random.next_below(operand_range(instruction.opcode, 2, instruction_count)));
+    return instruction;
+}
+
 } // namespace
 
 GenomeMutator::GenomeMutator(MutationConfig config)
     : config_(config)
 {
-    if (config_.probability_ppm > MutationConfig::MaxProbabilityPpm) {
+    if (config_.probability_ppm > MutationConfig::MaxProbabilityPpm
+        || config_.insertion_ppm > MutationConfig::MaxProbabilityPpm
+        || config_.deletion_ppm > MutationConfig::MaxProbabilityPpm) {
         throw std::invalid_argument(
             "Mutation probability cannot exceed 1000000 ppm"
         );
@@ -63,11 +77,28 @@ GenomeMutator::GenomeMutator(MutationConfig config)
 }
 
 Genome GenomeMutator::mutate(const Genome& parent, RandomGenerator& random) const {
-    if (config_.mode == MutationMode::ValidOperands) {
-        return mutate_instructions(parent, random);
+    Genome child = config_.mode == MutationMode::ValidOperands
+        ? mutate_instructions(parent, random)
+        : mutate_bytes(parent, random);
+
+    mutate_structure(child, random);
+    return child;
+}
+
+void GenomeMutator::mutate_structure(Genome& genome, RandomGenerator& random) const {
+    if (config_.insertion_ppm > 0
+        && random.next_below(MutationConfig::MaxProbabilityPpm) < config_.insertion_ppm
+        && genome.instruction_count() < Genome::MaxInstructions) {
+        const auto count = static_cast<std::uint32_t>(genome.instruction_count());
+        const auto index = random.next_below(count + 1);
+        insert_instruction(genome, index, random_instruction(count + 1, random));
     }
 
-    return mutate_bytes(parent, random);
+    if (config_.deletion_ppm > 0
+        && random.next_below(MutationConfig::MaxProbabilityPpm) < config_.deletion_ppm
+        && genome.instruction_count() > 1) {
+        delete_instruction(genome, random.next_below(static_cast<std::uint32_t>(genome.instruction_count())));
+    }
 }
 
 // One draw per byte, so the sequence of random numbers does not depend on earlier results.

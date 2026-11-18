@@ -1,10 +1,12 @@
-// SFML visualization. Click an organism to inspect it. H: help, Space: pause, Up/Down: speed.
+// SFML visualization. Click an organism to inspect it. H: help, Space: pause, Up/Down: speed, S/L: save/load.
 
 #include "analytics/evolution_analytics.hpp"
 #include "analytics/lineage_tracker.hpp"
 #include "analytics/organism_inspector.hpp"
 #include "core/energy_costs.hpp"
+#include "experiments/scenarios.hpp"
 #include "experiments/strategies.hpp"
+#include "persistence/snapshot.hpp"
 #include "simulation/simulation.hpp"
 
 #include <SFML/Graphics.hpp>
@@ -12,10 +14,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <iomanip>
 #include <map>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -311,7 +315,7 @@ void draw_help(sf::RenderTarget& target, const TextRenderer& text) {
           "- A color that spreads is a successful strategy; a color that vanishes failed.", 16, TextColor },
         { "TRY IT", 18, LightColor },
         { "Click a circle to read its genome and the mutations in its family line.\n"
-          "Space: pause     Up / Down: simulation speed     H: show or hide this help", 16, TextColor },
+          "Space: pause     Up / Down: simulation speed     S / L: save / load world.eco     H: show or hide this help", 16, TextColor },
         { "Press H to start", 20, ChemicalColor },
     };
 
@@ -330,60 +334,36 @@ double energy_stock(const World& world, ResourceType type) {
     return static_cast<double>(world.total_energy(type)) / static_cast<double>(capacity);
 }
 
-// Light is rich in the west and fades to nothing in the middle, chemical energy is the mirror image in the east.
-World make_world() {
-    World world(GridWidth, GridHeight, Environment{ 0, 200, 0, 10 }, Environment{ 0, 200, 0, 10 });
+constexpr const char* SaveFile = "world.eco";
 
-    for (std::uint16_t y = 0; y < GridHeight; ++y) {
-        for (std::uint16_t x = 0; x < GridWidth; ++x) {
-            // Cells that never regenerate a resource start without it, so the map shows where the food is.
-            const std::uint32_t light_rate = x < 10 ? 3 * (10 - x) : 0;
-            const std::uint32_t chemical_rate = x > 13 ? 3 * (x - 13) : 0;
-            world.cell(ResourceType::Light, { x, y }) = Environment{ light_rate > 0 ? 100u : 0u, 200, light_rate, 10 };
-            world.cell(ResourceType::Chemical, { x, y }) = Environment{ chemical_rate > 0 ? 100u : 0u, 200, chemical_rate, 10 };
-        }
+void save_world(const Simulation& simulation, const LineageTracker& lineage) {
+    std::ofstream file(SaveFile);
+    write_snapshot(file, make_snapshot(simulation, lineage));
+    if (!file) {
+        throw std::runtime_error(std::string("Cannot write ") + SaveFile);
     }
-    return world;
 }
 
-// random world
-World make_random_world() {
-    RandomGenerator random(42);
-    World world(24, 16, Environment{ 0, 200, 0, 10 }, Environment{ 0, 1, 0, 0});
-
-    for (std::uint16_t y = 0; y < 16; ++y) {
-        for (std::uint16_t x = 0; x < 24; ++x) {
-            if (random.next_below(100) < 10) {
-                world.cell(ResourceType::Light, { x, y }) = Environment{ 100, 200, 15, 10 };
-            }
-        }
+// The running simulation is replaced only if the whole file is valid.
+void load_world(Simulation& simulation, LineageTracker& lineage) {
+    std::ifstream file(SaveFile);
+    if (!file) {
+        throw std::runtime_error(std::string("Cannot open ") + SaveFile);
     }
 
-	return world;
+    auto snapshot = read_snapshot(file);
+    simulation = Simulation(std::move(snapshot.simulation));
+    lineage = LineageTracker(std::move(snapshot.lineage));
+    simulation.add_observer(lineage);
 }
 
 } // namespace
 
 int main() {
-    SimulationConfig config;
-    config.mutation.probability_ppm = 5000;
-    config.mutation.mode = MutationMode::ValidOperands;
-    config.drops[static_cast<std::size_t>(ResourceType::Light)] = { 4, 100 };
-
-    Simulation simulation(config, make_random_world());
-
-    LineageTracker lineage;
+    auto demo = make_demo_snapshot();
+    Simulation simulation(std::move(demo.simulation));
+    LineageTracker lineage(std::move(demo.lineage));
     simulation.add_observer(lineage);
-
-    // Different strategies, spread over the map in a fixed pattern.
-    const Genome founders[] = {
-        make_forager(), make_wanderer(), make_forager(), make_hunter(), make_wanderer(), make_parasite()
-    };
-    for (std::uint16_t i = 0; i < 24; ++i) {
-        simulation.add_organism(founders[i % std::size(founders)],
-            { static_cast<std::uint16_t>(i * 7 % GridWidth), static_cast<std::uint16_t>(i * 5 % GridHeight) });
-    }
-
     sf::ContextSettings settings;
     settings.antiAliasingLevel = 4;
     sf::RenderWindow window(sf::VideoMode({ WindowWidth, WindowHeight }), "Digital Ecosystem",
@@ -397,8 +377,15 @@ int main() {
     bool paused = false;
     int ticks_per_second = DefaultTicksPerSecond;
     float tick_budget = 0.0f;   // ticks that are due; ticks are paid for by the time that passes between frames
+    std::string status;         // the result of the last save or load, shown for a few seconds
+    float status_until = 0.0f;
     sf::Clock clock;
     sf::Clock frame_clock;
+
+    const auto report = [&](const std::string& message) {
+        status = message;
+        status_until = clock.getElapsedTime().asSeconds() + 4.0f;
+    };
 
     while (window.isOpen()) {
         const float seconds = clock.getElapsedTime().asSeconds();
@@ -416,6 +403,22 @@ int main() {
                     ticks_per_second = std::min(ticks_per_second * 2, MaxTicksPerSecond);
                 } else if (key->code == sf::Keyboard::Key::Down) {
                     ticks_per_second = std::max(ticks_per_second / 2, 1);
+                } else if (key->code == sf::Keyboard::Key::S) {
+                    try {
+                        save_world(simulation, lineage);
+                        report(std::string("Saved to ") + SaveFile);
+                    } catch (const std::exception& error) {
+                        report(error.what());
+                    }
+                } else if (key->code == sf::Keyboard::Key::L) {
+                    try {
+                        load_world(simulation, lineage);
+                        history = std::vector<std::vector<double>>(3);
+                        selected = 0;
+                        report(std::string("Loaded ") + SaveFile);
+                    } catch (const std::exception& error) {
+                        report(error.what());
+                    }
                 }
             } else if (const auto* click = event->getIf<sf::Event::MouseButtonPressed>()) {
                 if (click->button == sf::Mouse::Button::Left && !show_help) {
@@ -428,7 +431,7 @@ int main() {
 
         for (; tick_budget >= 1.0f; tick_budget -= 1.0f) {
             simulation.tick();
-            history[0].push_back(static_cast<double>(simulation.organisms().size()) / config.maximum_population);
+            history[0].push_back(static_cast<double>(simulation.organisms().size()) / simulation.config().maximum_population);
             history[1].push_back(energy_stock(simulation.world(), ResourceType::Light));
             history[2].push_back(energy_stock(simulation.world(), ResourceType::Chemical));
         }
@@ -455,7 +458,10 @@ int main() {
         text.draw(window, "chemical", { PanelX + 160.0f, 430.0f }, 13, ChemicalColor);
 
         draw_genome_legend(window, text, 470.0f, simulation.organisms());
-        text.draw(window, "Click: inspect   H: help\nSpace: pause   Up/Down: speed", { PanelX, 640.0f }, 13, DimTextColor);
+        text.draw(window, "Click: inspect   H: help\nSpace: pause   Up/Down: speed\nS: save   L: load", { PanelX, 625.0f }, 13, DimTextColor);
+        if (seconds < status_until) {
+            text.draw(window, status, { PanelX, 595.0f }, 14, ChemicalColor);
+        }
 
         draw_rectangle(window, { InspectorX, 20.0f }, { InspectorWidth, WindowHeight - 40.0f }, PanelColor);
         text.draw(window, inspector_text(simulation, lineage, selected), { InspectorX + 14.0f, 32.0f }, 14, TextColor);

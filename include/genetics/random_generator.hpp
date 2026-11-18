@@ -32,6 +32,10 @@ public:
         return static_cast<std::uint32_t>(value % bound);
     }
 
+    // The generator that was created from this value continues exactly where this one is now.
+    // Used to save and restore a simulation.
+    std::uint64_t state() const noexcept { return state_; }
+
 private:
     std::uint64_t state_;
 };

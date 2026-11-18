@@ -13,12 +13,31 @@ Simulation::Simulation(SimulationConfig config, Environment light, Environment c
 }
 
 Simulation::Simulation(SimulationConfig config, World world)
-    : config_(config),
-      world_(std::move(world)),
-      mutator_(config.mutation),
-      random_(config.random_seed),
-      drop_random_(config.random_seed ^ 0xA5A5A5A5A5A5A5A5ULL),
-      movement_random_(config.random_seed ^ 0x5A5A5A5A5A5A5A5AULL)
+    : Simulation(SimulationState{
+        .config = config,
+        .world = std::move(world),
+        .random_states = {
+            config.random_seed,
+            config.random_seed ^ 0xA5A5A5A5A5A5A5A5ULL,   // energy drops
+            config.random_seed ^ 0x5A5A5A5A5A5A5A5AULL    // MOVE Random
+        }
+    })
+{
+}
+
+Simulation::Simulation(SimulationState state)
+    : config_(state.config),
+      world_(std::move(state.world)),
+      schedulers_(std::move(state.schedulers)),
+      mutator_(state.config.mutation),
+      random_(state.random_states[0]),
+      drop_random_(state.random_states[1]),
+      movement_random_(state.random_states[2]),
+      statistics_(state.statistics),
+      organisms_(std::move(state.organisms)),
+      replication_requests_(std::move(state.replication_requests)),
+      next_organism_id_(state.next_organism_id),
+      current_tick_(state.current_tick)
 {
     if (config_.maximum_population == 0) {
         throw std::invalid_argument("Maximum population must be at least 1");
@@ -37,6 +56,35 @@ Simulation::Simulation(SimulationConfig config, World world)
     if (config_.instruction_budget_per_tick == 0) {
         throw std::invalid_argument("Instruction budget must be at least 1");
     }
+
+    if (organisms_.size() > config_.maximum_population) {
+        throw std::invalid_argument("There are more organisms than the maximum population");
+    }
+
+    std::uint64_t previous_id = 0;
+    for (const auto& organism : organisms_) {
+        if (!organism.genome.is_valid()
+            || !world_.contains(organism.position)
+            || organism.id <= previous_id
+            || organism.id >= next_organism_id_) {
+            throw std::invalid_argument("An organism in the state is not consistent");
+        }
+        previous_id = organism.id;
+    }
+}
+
+SimulationState Simulation::state() const {
+    return SimulationState{
+        .config = config_,
+        .world = world_,
+        .schedulers = schedulers_,
+        .random_states = { random_.state(), drop_random_.state(), movement_random_.state() },
+        .statistics = statistics_,
+        .organisms = organisms_,
+        .replication_requests = replication_requests_,
+        .next_organism_id = next_organism_id_,
+        .current_tick = current_tick_
+    };
 }
 
 void Simulation::add_organism(Genome genome, Position position) {
@@ -498,6 +546,10 @@ const std::vector<Organism>& Simulation::organisms() const {
 
 const World& Simulation::world() const {
     return world_;
+}
+
+const SimulationConfig& Simulation::config() const {
+    return config_;
 }
 
 const SimulationStatistics& Simulation::statistics() const {

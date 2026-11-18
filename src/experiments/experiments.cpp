@@ -506,6 +506,41 @@ void experiment_9() {
     print_bands(rows);
 }
 
+// Survivors' genome lengths, with and without structural mutations.
+void experiment_13() {
+    std::vector<Placed> founders;
+    spread(founders, make_forager(), 16);
+
+    for (const std::uint32_t structural_ppm : { 0u, 20000u }) {
+        std::cout << "== 13. Genome length, 16 foragers in the drop world, 5000 ppm point mutations, "
+                  << structural_ppm << " ppm insertions and as many deletions per birth ==\n";
+
+        std::vector<Row> rows;
+        for (int seed = 1; seed <= Seeds; ++seed) {
+            auto config = drop_config(5000, seed);
+            config.mutation.insertion_ppm = structural_ppm;
+            config.mutation.deletion_ppm = structural_ppm;
+
+            Row row{ "seed " + std::to_string(seed), std::vector<double>(4) };   // pop, mean, min, max length
+            row.values[2] = Genome::MaxInstructions;
+            const auto organisms = run_grid(config, drop_world(), founders);
+
+            for (const auto& organism : organisms) {
+                const auto length = static_cast<double>(organism.genome.instruction_count());
+                row.values[1] += length / organisms.size();
+                row.values[2] = std::min(row.values[2], length);
+                row.values[3] = std::max(row.values[3], length);
+            }
+            row.values[0] = static_cast<double>(organisms.size());
+            if (organisms.empty()) {
+                row.values[2] = 0;
+            }
+            rows.push_back(row);
+        }
+        print_table({ "pop", "mean_len", "min_len", "max_len" }, rows);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -521,4 +556,5 @@ int main() {
     experiment_10();
     experiment_11();
     experiment_12();
+    experiment_13();
 }

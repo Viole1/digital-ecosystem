@@ -1,6 +1,12 @@
 #include "analytics/lineage_tracker.hpp"
 
 #include <algorithm>
+#include <utility>
+
+LineageTracker::LineageTracker(std::vector<LineageRecord> records)
+    : records_(std::move(records))
+{
+}
 
 void LineageTracker::on_organism_born(const OrganismBorn& event) noexcept {
     records_.push_back({

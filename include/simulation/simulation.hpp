@@ -8,6 +8,8 @@
 #include "genetics/genome_mutator.hpp"
 #include "genetics/random_generator.hpp"
 #include "simulation/events.hpp"
+#include "simulation/simulation_config.hpp"
+#include "simulation/simulation_state.hpp"
 #include "simulation/statistics.hpp"
 #include "vm/virtual_machine.hpp"
 
@@ -15,23 +17,6 @@
 #include <cstdint>
 #include <set>
 #include <vector>
-
-// New energy that appears in random cells of one resource, `per_tick` drops of `amount` every tick.
-// A cell keeps at most its capacity. Drops use their own random stream, so they never change mutations.
-struct EnergyDrops {
-	std::uint32_t per_tick{};
-	std::uint32_t amount{};
-};
-
-struct SimulationConfig {
-	std::uint32_t maximum_population{ 100 };
-	std::uint32_t maximum_age{ 1000 };
-	std::uint32_t death_energy_return_percent{ 50 };
-	std::uint32_t instruction_budget_per_tick{ 8 };
-	MutationConfig mutation{};
-	std::uint64_t random_seed{ 1 };
-	std::array<EnergyDrops, ResourceCount> drops{};   // indexed by ResourceType
-};
 
 class Simulation {
 public:
@@ -45,6 +30,14 @@ public:
 
 	// A world of many cells; see World.
 	Simulation(SimulationConfig config, World world);
+
+	// Continues from a saved state, see state(). Throws std::invalid_argument if the state is not consistent:
+	// an invalid configuration, an organism with an invalid genome or outside of the world,
+	// organisms that are not sorted by id, or ids that are not below next_organism_id.
+	explicit Simulation(SimulationState state);
+
+	// A copy of everything that decides how the simulation continues.
+	SimulationState state() const;
 
 	// Adds an initial (generation 0) organism in the given cell. The genome must be valid
 	// and the position must be inside of the world.
@@ -62,6 +55,7 @@ public:
 	void tick();
 	const std::vector<Organism>& organisms() const;
 	const World& world() const;
+	const SimulationConfig& config() const;
 	const SimulationStatistics& statistics() const;
 	std::uint64_t current_tick() const;
 

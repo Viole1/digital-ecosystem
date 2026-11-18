@@ -24,18 +24,31 @@ std::string index_label(std::size_t index) {
     return label.str();
 }
 
-// One line per changed instruction, oldest ancestor first.
+// One line per change, oldest ancestor first: "01 A -> B", "+03 A" for an insertion, "-03 A" for a deletion.
+std::string describe(const GenomeChange& change) {
+    const auto label = index_label(change.index);
+
+    switch (change.kind) {
+    case GenomeChange::Kind::Inserted:
+        return "+" + label + " " + format_instruction(change.after);
+    case GenomeChange::Kind::Deleted:
+        return "-" + label + " " + format_instruction(change.before);
+    case GenomeChange::Kind::Changed:
+        break;
+    }
+
+    const auto before = format_instruction(change.before);
+    const auto after = format_instruction(change.after);
+
+    // The disassembly hides operands that the instruction ignores.
+    return label + " " + before + " -> " + after + (before == after ? " (unused operand)" : "");
+}
+
 std::vector<std::string> mutation_lines(const std::vector<const LineageRecord*>& ancestry) {
     std::vector<std::string> lines;
     for (const auto* record : ancestry) {
         for (const auto& change : record->changes) {
-            const auto before = format_instruction(change.before);
-            const auto after = format_instruction(change.after);
-
-            // The disassembly hides operands that the instruction ignores.
-            lines.push_back(
-                "Gen " + std::to_string(record->generation) + ": " + index_label(change.index) + " "
-                + before + " -> " + after + (before == after ? " (unused operand)" : ""));
+            lines.push_back("Gen " + std::to_string(record->generation) + ": " + describe(change));
         }
     }
     return lines;

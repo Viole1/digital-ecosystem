@@ -23,6 +23,9 @@ struct LineageRecord {
 // Attach it to the Simulation before the first organism is added.
 class LineageTracker : public SimulationObserver {
 public:
+    // The records of the organisms that were born before the tracker was attached, e.g. from a saved snapshot.
+    explicit LineageTracker(std::vector<LineageRecord> records = {});
+
     void on_organism_born(const OrganismBorn& event) noexcept override;
     void on_organism_died(const OrganismDied& event) noexcept override;
 

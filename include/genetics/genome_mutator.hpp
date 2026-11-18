@@ -21,14 +21,23 @@ struct MutationConfig {
     std::uint32_t probability_ppm{ 1000 };
 
     MutationMode mode{ MutationMode::ByteReplacement };
+
+    // Structural mutations, in parts per million per birth (not per byte). An insertion puts a random
+    // valid instruction at a random position, a deletion removes a random instruction. Jump targets are
+    // updated so that programs keep working (see genome_edit.hpp). The length stays between 1 and
+    // Genome::MaxInstructions: an insertion into a full genome and a deletion from a one-instruction genome
+    // do nothing. Both are off by default, and when they are off they do not use random numbers.
+    std::uint32_t insertion_ppm{ 0 };
+    std::uint32_t deletion_ppm{ 0 };
 };
 
 class GenomeMutator {
 public:
-    // Throws std::invalid_argument if the probability is above 1 000 000 ppm.
+    // Throws std::invalid_argument if a probability is above 1 000 000 ppm.
     explicit GenomeMutator(MutationConfig config = {});
 
-    // Returns a mutated copy. The parent is not changed and the length stays the same.
+    // Returns a mutated copy. The parent is not changed. The length stays the same unless a
+    // structural mutation happens (insertion_ppm, deletion_ppm).
     [[nodiscard]]
     Genome mutate(const Genome& parent, RandomGenerator& random) const;
 
@@ -38,4 +47,5 @@ private:
     bool should_mutate(RandomGenerator& random) const;
     Genome mutate_bytes(const Genome& parent, RandomGenerator& random) const;
     Genome mutate_instructions(const Genome& parent, RandomGenerator& random) const;
+    void mutate_structure(Genome& genome, RandomGenerator& random) const;
 };
