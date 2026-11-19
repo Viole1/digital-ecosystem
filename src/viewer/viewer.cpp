@@ -1,6 +1,7 @@
 // SFML visualization. Click an organism to inspect it. H: help, Space: pause, Up/Down: speed, S/L: save/load.
 
 #include "analytics/evolution_analytics.hpp"
+#include "analytics/lineage_color.hpp"
 #include "analytics/lineage_tracker.hpp"
 #include "analytics/organism_inspector.hpp"
 #include "core/energy_costs.hpp"
@@ -108,23 +109,15 @@ float unit(std::uint64_t hash, int shift) {
     return static_cast<float>((hash >> shift) & 0xFFFF) / 65536.0f;
 }
 
-sf::Color from_hue(float hue, std::uint8_t alpha) {
-    // Fixed saturation and brightness keep every genome color bright and distinct from the dark background.
-    const float h = hue * 6.0f;
-    const float x = 1.0f - std::fabs(std::fmod(h, 2.0f) - 1.0f);
-    const float rgb[6][3] = { {1, x, 0}, {x, 1, 0}, {0, 1, x}, {0, x, 1}, {x, 0, 1}, {1, 0, x} };
-    const auto* c = rgb[static_cast<int>(h) % 6];
-    const auto channel = [](float value) { return static_cast<std::uint8_t>(110 + 135 * value); };
-    return sf::Color(channel(c[0]), channel(c[1]), channel(c[2]), alpha);
+sf::Color to_sf_color(OrganismColor color, std::uint8_t alpha = 255) {
+    return sf::Color(color.r, color.g, color.b, alpha);
 }
 
-// The same genome always gets the same color.
-sf::Color genome_color(const Genome& genome, std::uint8_t alpha = 255) {
-    std::uint64_t hash = 14695981039346656037ULL;
-    for (const auto byte : genome.instructions) {
-        hash = (hash ^ byte) * 1099511628211ULL;
-    }
-    return from_hue(unit(mix(hash), 0), alpha);
+// The color of an organism comes from its ancestry (see LineageColorTracker), not from its raw
+// genome bytes: related organisms share close colors, so a spreading color marks a successful,
+// largely unmutated strategy and a drifting, vanishing color marks a failed mutation.
+sf::Color organism_color(const LineageColorTracker& colors, std::uint64_t organism_id, std::uint8_t alpha = 255) {
+    return to_sf_color(colors.color_of(organism_id), alpha);
 }
 
 // The organism is drawn in its cell. Its place inside the cell and the small wobble are only for looks,
@@ -146,12 +139,13 @@ float organism_radius(const Organism& organism) {
     return (3.0f + 6.0f * energy) * growth;
 }
 
-void draw_organism(sf::RenderTarget& target, const Organism& organism, float seconds, bool selected) {
+void draw_organism(sf::RenderTarget& target, const Organism& organism, const LineageColorTracker& colors,
+                   float seconds, bool selected) {
     const auto position = organism_position(organism, seconds);
     const float radius = organism_radius(organism);
 
-    draw_circle(target, position, radius * 1.6f, genome_color(organism.genome, 40));
-    draw_circle(target, position, radius, genome_color(organism.genome, 230), genome_color(organism.genome), 1.0f);
+    draw_circle(target, position, radius * 1.6f, organism_color(colors, organism.id, 40));
+    draw_circle(target, position, radius, organism_color(colors, organism.id, 230), organism_color(colors, organism.id), 1.0f);
     draw_circle(target, { position.x - radius * 0.25f, position.y - radius * 0.25f }, radius * 0.35f,
                 sf::Color(255, 255, 255, 120));
 
@@ -239,33 +233,45 @@ std::string format_stats(const PopulationSnapshot& snapshot, int speed, bool pau
     return text.str();
 }
 
-// The most common genomes with their organism counts, most common first.
-std::vector<std::pair<Genome, std::size_t>> top_genomes(const std::vector<Organism>& organisms, std::size_t limit) {
-    std::map<std::vector<std::uint8_t>, std::size_t> counts;
+// The most common genomes with their organism counts and one representative organism id (used to
+// look up the legend's color), most common first.
+struct GenomeTally {
+    Genome genome;
+    std::size_t count{};
+    std::uint64_t representative_id{};
+};
+
+std::vector<GenomeTally> top_genomes(const std::vector<Organism>& organisms, std::size_t limit) {
+    std::map<std::vector<std::uint8_t>, GenomeTally> tallies;
     for (const auto& organism : organisms) {
-        ++counts[organism.genome.instructions];
+        auto& tally = tallies[organism.genome.instructions];
+        if (tally.count++ == 0) {
+            tally.genome = organism.genome;
+            tally.representative_id = organism.id;
+        }
     }
 
-    std::vector<std::pair<Genome, std::size_t>> genomes;
-    for (const auto& [bytes, count] : counts) {
-        genomes.push_back({ Genome{ bytes }, count });
+    std::vector<GenomeTally> genomes;
+    genomes.reserve(tallies.size());
+    for (auto& [bytes, tally] : tallies) {
+        genomes.push_back(std::move(tally));
     }
 
     std::stable_sort(genomes.begin(), genomes.end(), [](const auto& left, const auto& right) {
-        return left.second > right.second;
+        return left.count > right.count;
     });
     genomes.resize(std::min(genomes.size(), limit));
     return genomes;
 }
 
 void draw_genome_legend(sf::RenderTarget& target, const TextRenderer& text, float top,
-                        const std::vector<Organism>& organisms) {
+                        const std::vector<Organism>& organisms, const LineageColorTracker& colors) {
     text.draw(target, "GENOME COLORS", { PanelX, top }, 14, DimTextColor);
 
     float y = top + 24.0f;
-    for (const auto& [genome, count] : top_genomes(organisms, LegendGenomes)) {
-        draw_circle(target, { PanelX + 8.0f, y + 9.0f }, 7.0f, genome_color(genome));
-        text.draw(target, std::to_string(count) + "  " + strategy_name(strategy_index(genome)),
+    for (const auto& tally : top_genomes(organisms, LegendGenomes)) {
+        draw_circle(target, { PanelX + 8.0f, y + 9.0f }, 7.0f, organism_color(colors, tally.representative_id));
+        text.draw(target, std::to_string(tally.count) + "  " + strategy_name(strategy_index(tally.genome)),
                   { PanelX + 24.0f, y }, 14, TextColor);
         y += 22.0f;
     }
@@ -304,8 +310,8 @@ void draw_help(sf::RenderTarget& target, const TextRenderer& text) {
         { "WHAT YOU SEE", 18, LightColor },
         { "Map            yellow cells hold light energy (brighter: more left); chemical energy is green\n"
           "Circle size    energy of the organism: bigger means richer\n"
-          "Circle color   its genome: the same color means the same program\n"
-          "New color      a mutation happened and a new variant was born\n"
+          "Circle color   its lineage: related organisms share close colors, an exact copy keeps it exactly\n"
+          "Color drift    a mutation happened: the hue shifts a little from the parent's\n"
           "Tiny dot       a newborn, it grows as it ages\n"
           "Bars, graph    total energy left in the world; white line: population", 16, TextColor },
         { "WHAT TO WATCH", 18, LightColor },
@@ -345,7 +351,7 @@ void save_world(const Simulation& simulation, const LineageTracker& lineage) {
 }
 
 // The running simulation is replaced only if the whole file is valid.
-void load_world(Simulation& simulation, LineageTracker& lineage) {
+void load_world(Simulation& simulation, LineageTracker& lineage, LineageColorTracker& colors) {
     std::ifstream file(SaveFile);
     if (!file) {
         throw std::runtime_error(std::string("Cannot open ") + SaveFile);
@@ -353,8 +359,10 @@ void load_world(Simulation& simulation, LineageTracker& lineage) {
 
     auto snapshot = read_snapshot(file);
     simulation = Simulation(std::move(snapshot.simulation));
+    colors = LineageColorTracker(snapshot.lineage);    // read before the records are moved below
     lineage = LineageTracker(std::move(snapshot.lineage));
     simulation.add_observer(lineage);
+    simulation.add_observer(colors);
 }
 
 } // namespace
@@ -362,8 +370,10 @@ void load_world(Simulation& simulation, LineageTracker& lineage) {
 int main() {
     auto demo = make_demo_snapshot();
     Simulation simulation(std::move(demo.simulation));
+    LineageColorTracker colors(demo.lineage);    // read before the records are moved below
     LineageTracker lineage(std::move(demo.lineage));
     simulation.add_observer(lineage);
+    simulation.add_observer(colors);
     sf::ContextSettings settings;
     settings.antiAliasingLevel = 4;
     sf::RenderWindow window(sf::VideoMode({ WindowWidth, WindowHeight }), "Digital Ecosystem",
@@ -412,7 +422,7 @@ int main() {
                     }
                 } else if (key->code == sf::Keyboard::Key::L) {
                     try {
-                        load_world(simulation, lineage);
+                        load_world(simulation, lineage, colors);
                         history = std::vector<std::vector<double>>(3);
                         selected = 0;
                         report(std::string("Loaded ") + SaveFile);
@@ -440,7 +450,7 @@ int main() {
 
         draw_world(window, simulation.world());
         for (const auto& organism : simulation.organisms()) {
-            draw_organism(window, organism, seconds, organism.id == selected);
+            draw_organism(window, organism, colors, seconds, organism.id == selected);
         }
 
         const auto snapshot = take_snapshot(simulation);
@@ -457,7 +467,7 @@ int main() {
         text.draw(window, "light", { PanelX + 100.0f, 430.0f }, 13, LightColor);
         text.draw(window, "chemical", { PanelX + 160.0f, 430.0f }, 13, ChemicalColor);
 
-        draw_genome_legend(window, text, 470.0f, simulation.organisms());
+        draw_genome_legend(window, text, 470.0f, simulation.organisms(), colors);
         text.draw(window, "Click: inspect   H: help\nSpace: pause   Up/Down: speed\nS: save   L: load", { PanelX, 625.0f }, 13, DimTextColor);
         if (seconds < status_until) {
             text.draw(window, status, { PanelX, 595.0f }, 14, ChemicalColor);

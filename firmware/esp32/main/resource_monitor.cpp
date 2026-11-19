@@ -1,0 +1,88 @@
+#include "resource_monitor.hpp"
+
+#include "sdkconfig.h"
+
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_wifi.h"
+
+namespace {
+
+constexpr const char* Tag = "memory_guard";
+
+class MonitorLock {
+public:
+    explicit MonitorLock(ResourceMonitor& monitor) : mutex_(monitor.mutex) {
+        xSemaphoreTake(mutex_, portMAX_DELAY);
+    }
+    ~MonitorLock() { xSemaphoreGive(mutex_); }
+    MonitorLock(const MonitorLock&) = delete;
+    MonitorLock& operator=(const MonitorLock&) = delete;
+
+private:
+    SemaphoreHandle_t mutex_;
+};
+
+} // namespace
+
+void resource_monitor_init(ResourceMonitor& monitor) {
+    monitor.mutex = xSemaphoreCreateMutex();
+    monitor.metrics = ResourceMetrics{};
+}
+
+ResourceMetrics resource_monitor_copy(ResourceMonitor& monitor) {
+    MonitorLock lock(monitor);
+    return monitor.metrics;
+}
+
+void memory_guard_task(void* arg) {
+    auto* args = static_cast<MemoryGuardArgs*>(arg);
+    bool guard_engaged = false;
+
+    constexpr std::size_t WarningBytes = static_cast<std::size_t>(CONFIG_DIGITAL_ECOSYSTEM_HEAP_WARNING_KB) * 1024;
+    constexpr std::size_t CriticalBytes = static_cast<std::size_t>(CONFIG_DIGITAL_ECOSYSTEM_HEAP_CRITICAL_KB) * 1024;
+    constexpr std::size_t RecoverBytes = static_cast<std::size_t>(CONFIG_DIGITAL_ECOSYSTEM_HEAP_RECOVER_KB) * 1024;
+    static_assert(RecoverBytes > CriticalBytes,
+                  "the recovery threshold must be above the critical one, or the guard would flap");
+
+    while (true) {
+        const auto free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+
+        if (!guard_engaged && free_internal < CriticalBytes) {
+            ESP_LOGE(Tag, "internal heap critical: %u bytes free -- auto-pausing the simulation",
+                     static_cast<unsigned>(free_internal));
+            send_control(args->control_queue, ControlMessage{ ControlCommand::AutoPause, 0 });
+            guard_engaged = true;
+        } else if (guard_engaged && free_internal > RecoverBytes) {
+            ESP_LOGW(Tag, "internal heap recovered: %u bytes free -- resuming the simulation",
+                     static_cast<unsigned>(free_internal));
+            send_control(args->control_queue, ControlMessage{ ControlCommand::AutoResume, 0 });
+            guard_engaged = false;
+        } else if (!guard_engaged && free_internal < WarningBytes) {
+            ESP_LOGW(Tag, "internal heap low: %u bytes free", static_cast<unsigned>(free_internal));
+        }
+
+        wifi_ap_record_t ap_info{};
+        const bool wifi_ok = esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK;
+
+        {
+            MonitorLock lock(*args->monitor);
+            auto& metrics = args->monitor->metrics;
+            metrics.uptime_us = esp_timer_get_time();
+            metrics.free_heap_internal = free_internal;
+            metrics.min_free_heap_internal = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+            metrics.free_heap_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+            metrics.min_free_heap_psram = heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM);
+            metrics.task_count = uxTaskGetNumberOfTasks();
+            metrics.simulation_task_stack_headroom = args->simulation_task_handle
+                ? static_cast<std::uint32_t>(uxTaskGetStackHighWaterMark(args->simulation_task_handle))
+                : 0;
+            metrics.wifi_connected = wifi_ok;
+            metrics.wifi_rssi = wifi_ok ? ap_info.rssi : 0;
+            metrics.heap_guard_engaged = guard_engaged;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}

@@ -4,6 +4,7 @@ project(DigitalEcosystem)
 
 add_library(DigitalEcosystemCore
     src/analytics/evolution_analytics.cpp
+    src/analytics/lineage_color.cpp
     src/analytics/lineage_tracker.cpp
     src/analytics/organism_inspector.cpp
     src/core/environment.cpp

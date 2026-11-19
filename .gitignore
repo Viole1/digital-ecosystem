@@ -81,6 +81,14 @@ cmake-build-*/
 *.tmp
 *.dmp
 
+### ESP-IDF ###
+# Generated from sdkconfig.defaults by `idf.py set-target`/`idf.py menuconfig`; machine/user
+# specific (e.g. WiFi credentials entered via menuconfig), so it is not committed.
+sdkconfig
+sdkconfig.old
+managed_components/
+dependencies.lock
+
 ### OS files ###
 Thumbs.db
 desktop.ini

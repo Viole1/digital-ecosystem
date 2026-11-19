@@ -1,0 +1,77 @@
+menu "Digital Ecosystem"
+
+    config DIGITAL_ECOSYSTEM_WIFI_SSID
+        string "WiFi SSID"
+        default "myssid"
+        help
+            Network the ESP32 connects to as a station. The web server (REST + WebSocket) only
+            starts once this connects, but the simulation itself runs with or without WiFi.
+
+    config DIGITAL_ECOSYSTEM_WIFI_PASSWORD
+        string "WiFi password"
+        default "mypassword"
+        help
+            WPA/WPA2 password for DIGITAL_ECOSYSTEM_WIFI_SSID. Leave empty for an open network.
+
+    config DIGITAL_ECOSYSTEM_WORLD_WIDTH
+        int "World width (cells)"
+        default 24
+        range 1 64
+        help
+            Matches the desktop viewer's default (24x16). Each cell holds its own light/chemical
+            pools, so a larger world uses more memory and costs more per tick.
+
+    config DIGITAL_ECOSYSTEM_WORLD_HEIGHT
+        int "World height (cells)"
+        default 16
+        range 1 64
+
+    config DIGITAL_ECOSYSTEM_MAX_POPULATION
+        int "Maximum population"
+        default 100
+        range 1 2000
+        help
+            Hard cap enforced by the simulation itself (Simulation::add_organism/replication
+            refuse to exceed it). The memory guard task can lower the effective cap further at
+            runtime if free heap gets low; see the thresholds below.
+
+    config DIGITAL_ECOSYSTEM_TICK_RATE_HZ
+        int "Simulation tick rate (Hz)"
+        default 32
+        range 1 1000
+        help
+            How many simulation ticks per second to aim for when not paused.
+
+    config DIGITAL_ECOSYSTEM_HEAP_WARNING_KB
+        int "Internal heap warning threshold (KB)"
+        default 40
+        help
+            When free internal (non-PSRAM) heap drops below this, a warning is logged so the
+            condition is visible before it becomes critical.
+
+    config DIGITAL_ECOSYSTEM_HEAP_CRITICAL_KB
+        int "Internal heap critical threshold (KB)"
+        default 24
+        help
+            When free internal heap drops below this, the memory guard task auto-pauses the
+            simulation (via the control queue, same as a manual pause) until it recovers.
+
+    config DIGITAL_ECOSYSTEM_HEAP_RECOVER_KB
+        int "Internal heap recovery threshold (KB)"
+        default 60
+        help
+            Free internal heap must climb back above this before an auto-pause triggered by the
+            critical threshold is lifted. Must stay above the critical threshold; the gap avoids
+            rapidly flipping between paused and running (hysteresis).
+
+    config DIGITAL_ECOSYSTEM_HTTP_PORT
+        int "HTTP server port"
+        default 80
+
+    config DIGITAL_ECOSYSTEM_BROADCAST_INTERVAL_MS
+        int "WebSocket broadcast interval (ms)"
+        default 500
+        help
+            How often connected WebSocket clients receive a fresh state snapshot.
+
+endmenu

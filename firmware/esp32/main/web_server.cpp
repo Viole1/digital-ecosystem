@@ -1,0 +1,371 @@
+#include "web_server.hpp"
+
+#include "analytics/lineage_tracker.hpp"
+#include "analytics/organism_inspector.hpp"
+#include "simulation/simulation.hpp"
+
+#include "sdkconfig.h"
+
+#include "esp_http_server.h"
+#include "esp_log.h"
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+
+namespace {
+
+constexpr const char* Tag = "web_server";
+
+httpd_handle_t g_server{nullptr};
+WebServerDeps g_deps{};
+
+// --- A small, fixed-schema JSON writer/reader. ---
+// The control body and the state/metrics responses are entirely our own, small, flat schemas, so
+// a hand-rolled scan avoids pulling a JSON library (and its managed-component download) in for
+// about a dozen fields.
+
+std::string build_state_json(const PublicState& state) {
+    std::string json;
+    json.reserve(96 + state.organism_count * 96);
+    char buf[320];
+
+    std::snprintf(buf, sizeof(buf),
+        "{\"tick\":%llu,\"population\":%u,\"max_population\":%u,\"paused\":%s,\"auto_paused\":%s,"
+        "\"ticks_per_second\":%d,\"light_fraction\":%.4f,\"chemical_fraction\":%.4f,"
+        "\"world_width\":%d,\"world_height\":%d,\"organisms\":[",
+        static_cast<unsigned long long>(state.tick), static_cast<unsigned>(state.population),
+        static_cast<unsigned>(state.max_population),
+        state.paused ? "true" : "false", state.auto_paused ? "true" : "false",
+        state.ticks_per_second, state.light_fraction, state.chemical_fraction,
+        CONFIG_DIGITAL_ECOSYSTEM_WORLD_WIDTH, CONFIG_DIGITAL_ECOSYSTEM_WORLD_HEIGHT);
+    json += buf;
+
+    for (std::size_t i = 0; i < state.organism_count; ++i) {
+        const auto& organism = state.organisms[i];
+        std::snprintf(buf, sizeof(buf),
+            "%s{\"id\":%llu,\"parent_id\":%llu,\"x\":%u,\"y\":%u,\"energy\":%u,\"age\":%u,"
+            "\"generation\":%u,\"color\":\"#%02x%02x%02x\"}",
+            i == 0 ? "" : ",",
+            static_cast<unsigned long long>(organism.id), static_cast<unsigned long long>(organism.parent_id),
+            static_cast<unsigned>(organism.x), static_cast<unsigned>(organism.y),
+            static_cast<unsigned>(organism.energy), static_cast<unsigned>(organism.age),
+            static_cast<unsigned>(organism.generation),
+            organism.color.r, organism.color.g, organism.color.b);
+        json += buf;
+    }
+    json += "]}";
+    return json;
+}
+
+std::string build_metrics_json(const ResourceMetrics& metrics) {
+    char buf[384];
+    std::snprintf(buf, sizeof(buf),
+        "{\"uptime_ms\":%lld,\"free_heap_internal\":%u,\"min_free_heap_internal\":%u,"
+        "\"free_heap_psram\":%u,\"min_free_heap_psram\":%u,\"task_count\":%u,"
+        "\"simulation_task_stack_headroom\":%u,\"wifi_connected\":%s,\"wifi_rssi\":%d,"
+        "\"heap_guard_engaged\":%s}",
+        static_cast<long long>(metrics.uptime_us / 1000),
+        static_cast<unsigned>(metrics.free_heap_internal), static_cast<unsigned>(metrics.min_free_heap_internal),
+        static_cast<unsigned>(metrics.free_heap_psram), static_cast<unsigned>(metrics.min_free_heap_psram),
+        static_cast<unsigned>(metrics.task_count), static_cast<unsigned>(metrics.simulation_task_stack_headroom),
+        metrics.wifi_connected ? "true" : "false", metrics.wifi_rssi,
+        metrics.heap_guard_engaged ? "true" : "false");
+    return buf;
+}
+
+// Finds `"key"` followed by `:` then a quoted string value. Returns false if the key is missing or
+// malformed; never reads past `body`'s end.
+bool extract_json_string(const std::string& body, const char* key, std::string& out) {
+    const std::string needle = std::string("\"") + key + "\"";
+    auto pos = body.find(needle);
+    if (pos == std::string::npos) return false;
+    pos = body.find(':', pos + needle.size());
+    if (pos == std::string::npos) return false;
+    pos = body.find('"', pos);
+    if (pos == std::string::npos) return false;
+    const auto end = body.find('"', pos + 1);
+    if (end == std::string::npos) return false;
+    out = body.substr(pos + 1, end - pos - 1);
+    return true;
+}
+
+bool extract_json_int(const std::string& body, const char* key, int& out) {
+    const std::string needle = std::string("\"") + key + "\"";
+    auto pos = body.find(needle);
+    if (pos == std::string::npos) return false;
+    pos = body.find(':', pos + needle.size());
+    if (pos == std::string::npos) return false;
+    ++pos;
+    while (pos < body.size() && std::isspace(static_cast<unsigned char>(body[pos]))) ++pos;
+    char* end = nullptr;
+    const long value = std::strtol(body.c_str() + pos, &end, 10);
+    if (end == body.c_str() + pos) return false;
+    out = static_cast<int>(value);
+    return true;
+}
+
+// --- WebSocket clients ---
+
+// Upper bound on simultaneously open sockets (WebSocket viewers plus a few for plain REST calls).
+constexpr std::size_t MaxWsClients = 4;
+constexpr std::size_t MaxOpenSockets = MaxWsClients + 2;
+
+// Since ESP-IDF 6 the URI handler is no longer invoked for the WebSocket handshake itself, so
+// subscribers can't be registered there. Instead the server's own socket list is asked who has
+// completed a handshake; the server also forgets closed sockets by itself.
+std::size_t collect_ws_clients(httpd_handle_t server, std::array<int, MaxOpenSockets>& fds) {
+    std::array<int, MaxOpenSockets> all{};
+    std::size_t total = all.size();
+    if (httpd_get_client_list(server, &total, all.data()) != ESP_OK) {
+        return 0;
+    }
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < total; ++i) {
+        if (httpd_ws_get_fd_info(server, all[i]) == HTTPD_WS_CLIENT_WEBSOCKET) {
+            fds[count++] = all[i];
+        }
+    }
+    return count;
+}
+
+// --- REST handlers ---
+
+// The frontend is served from another origin (a dev server or a file on the PC), so every REST
+// response, errors included, must carry CORS headers or the browser hides the body from the page.
+void add_cors_headers(httpd_req_t* req) {
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+}
+
+// httpd_resp_send_err() ignores headers set beforehand, so errors are sent by hand.
+esp_err_t send_error(httpd_req_t* req, const char* status, const char* message) {
+    add_cors_headers(req);
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_sendstr(req, message);
+}
+
+esp_err_t cors_preflight_handler(httpd_req_t* req) {
+    add_cors_headers(req);
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Private-Network", "true");
+    httpd_resp_set_hdr(req, "Access-Control-Max-Age", "600");
+    httpd_resp_set_status(req, "204 No Content");
+    return httpd_resp_send(req, nullptr, 0);
+}
+
+esp_err_t state_get_handler(httpd_req_t* req) {
+    auto* deps = static_cast<WebServerDeps*>(req->user_ctx);
+    // Heap/PSRAM-allocated, not a stack local: PublicState is a few KB (see shared_state.hpp).
+    auto state = std::make_unique<PublicState>();
+    shared_state_copy(*deps->shared, *state);
+    const auto json = build_state_json(*state);
+    add_cors_headers(req);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, json.c_str());
+}
+
+esp_err_t metrics_get_handler(httpd_req_t* req) {
+    auto* deps = static_cast<WebServerDeps*>(req->user_ctx);
+    const auto json = build_metrics_json(resource_monitor_copy(*deps->monitor));
+    add_cors_headers(req);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, json.c_str());
+}
+
+esp_err_t organism_get_handler(httpd_req_t* req) {
+    auto* deps = static_cast<WebServerDeps*>(req->user_ctx);
+
+    char query[64];
+    char id_text[32];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK
+        || httpd_query_key_value(query, "id", id_text, sizeof(id_text)) != ESP_OK) {
+        return send_error(req, "400 Bad Request", "missing ?id=");
+    }
+    const auto organism_id = static_cast<std::uint64_t>(std::strtoull(id_text, nullptr, 10));
+
+    std::string body;
+    bool found = false;
+    bool ready = false;
+    {
+        SharedStateLock lock(*deps->shared);
+        ready = deps->shared->ready;
+        if (ready) {
+            const auto& organisms = deps->shared->simulation->organisms();
+            const auto it = std::find_if(organisms.begin(), organisms.end(),
+                [organism_id](const Organism& organism) { return organism.id == organism_id; });
+            if (it != organisms.end()) {
+                body = inspect_organism(*it, *deps->shared->lineage);
+                found = true;
+            }
+        }
+    }
+
+    if (!ready) {
+        return send_error(req, "503 Service Unavailable", "simulation starting");
+    }
+
+    if (!found) {
+        return send_error(req, "404 Not Found", "no living organism with that id");
+    }
+
+    add_cors_headers(req);
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_sendstr(req, body.c_str());
+}
+
+esp_err_t control_post_handler(httpd_req_t* req) {
+    auto* deps = static_cast<WebServerDeps*>(req->user_ctx);
+
+    constexpr std::size_t MaxBody = 256;
+    if (req->content_len == 0 || req->content_len >= MaxBody) {
+        return send_error(req, "400 Bad Request", "body must be a small JSON object");
+    }
+
+    char buf[MaxBody];
+    std::size_t received = 0;
+    while (received < req->content_len) {
+        const int chunk = httpd_req_recv(req, buf + received, req->content_len - received);
+        if (chunk <= 0) {
+            return send_error(req, "400 Bad Request", "failed to read body");
+        }
+        received += static_cast<std::size_t>(chunk);
+    }
+    buf[received] = '\0';
+    const std::string body(buf, received);
+
+    std::string action;
+    if (!extract_json_string(body, "action", action)) {
+        return send_error(req, "400 Bad Request", "expected {\"action\":...}");
+    }
+
+    int value = 0;
+    extract_json_int(body, "value", value);    // optional; stays 0 if absent or malformed
+
+    ControlMessage message;
+    if (action == "pause") {
+        message = { ControlCommand::Pause, 0 };
+    } else if (action == "resume") {
+        message = { ControlCommand::Resume, 0 };
+    } else if (action == "speed") {
+        message = { ControlCommand::SetSpeed, value };
+    } else if (action == "step") {
+        message = { ControlCommand::Step, value };
+    } else {
+        return send_error(req, "400 Bad Request", "unknown action");
+    }
+
+    const bool queued = send_control(deps->control_queue, message);
+    add_cors_headers(req);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, queued ? "{\"ok\":true}" : "{\"ok\":false,\"reason\":\"queue full\"}");
+}
+
+esp_err_t ws_handler(httpd_req_t* req) {
+    // One-way broadcast channel: whatever a client sends is read and discarded (the frame must be
+    // consumed or the next frame would be parsed from the middle of this one). Close/ping/pong
+    // control frames are answered by the server itself.
+    httpd_ws_frame_t frame{};
+    auto ret = httpd_ws_recv_frame(req, &frame, 0);
+    if (ret != ESP_OK || frame.len == 0) {
+        return ret;
+    }
+
+    constexpr std::size_t MaxClientFrame = 128;
+    if (frame.len > MaxClientFrame) {
+        return ESP_FAIL;    // drops the connection instead of buffering data we would discard
+    }
+    std::array<std::uint8_t, MaxClientFrame> sink{};
+    frame.payload = sink.data();
+    return httpd_ws_recv_frame(req, &frame, frame.len);
+}
+
+} // namespace
+
+bool web_server_start(const WebServerDeps& deps) {
+    g_deps = deps;
+
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.server_port = CONFIG_DIGITAL_ECOSYSTEM_HTTP_PORT;
+    config.uri_match_fn = httpd_uri_match_wildcard;
+    config.max_open_sockets = MaxOpenSockets;
+    config.lru_purge_enable = true;                // a stale tab must not lock the board out
+    config.stack_size = 6144;                      // JSON building needs a bit more than default
+    // Keeps the server off the simulation's dedicated core (see app_main.cpp), as requested: the
+    // web server and the simulation never compete for the same core.
+    config.core_id = 0;
+
+    if (httpd_start(&g_server, &config) != ESP_OK) {
+        ESP_LOGE(Tag, "httpd_start failed; the web server will stay off, the simulation is unaffected");
+        g_server = nullptr;
+        return false;
+    }
+
+    const httpd_uri_t state_uri = { .uri = "/api/state", .method = HTTP_GET, .handler = state_get_handler, .user_ctx = &g_deps };
+    const httpd_uri_t metrics_uri = { .uri = "/api/metrics", .method = HTTP_GET, .handler = metrics_get_handler, .user_ctx = &g_deps };
+    const httpd_uri_t organism_uri = { .uri = "/api/organism", .method = HTTP_GET, .handler = organism_get_handler, .user_ctx = &g_deps };
+    const httpd_uri_t control_uri = { .uri = "/api/control", .method = HTTP_POST, .handler = control_post_handler, .user_ctx = &g_deps };
+    const httpd_uri_t preflight_uri = { .uri = "/api/*", .method = HTTP_OPTIONS, .handler = cors_preflight_handler, .user_ctx = &g_deps };
+    const httpd_uri_t ws_uri = { .uri = "/ws", .method = HTTP_GET, .handler = ws_handler, .user_ctx = &g_deps, .is_websocket = true };
+
+    httpd_register_uri_handler(g_server, &state_uri);
+    httpd_register_uri_handler(g_server, &metrics_uri);
+    httpd_register_uri_handler(g_server, &organism_uri);
+    httpd_register_uri_handler(g_server, &control_uri);
+    httpd_register_uri_handler(g_server, &preflight_uri);
+    httpd_register_uri_handler(g_server, &ws_uri);
+
+    ESP_LOGI(Tag, "web server listening on port %d", config.server_port);
+    return true;
+}
+
+void web_server_stop() {
+    if (g_server) {
+        httpd_stop(g_server);
+        g_server = nullptr;
+    }
+}
+
+void web_server_broadcast_task(void*) {
+    // Allocated once (heap/PSRAM, see shared_state.hpp) and reused every cycle, never a stack local.
+    auto state = std::make_unique<PublicState>();
+
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(CONFIG_DIGITAL_ECOSYSTEM_BROADCAST_INTERVAL_MS));
+
+        if (!g_server || !g_deps.shared || !shared_state_is_ready(*g_deps.shared)) {
+            continue;
+        }
+
+        std::array<int, MaxOpenSockets> fds{};
+        const auto count = collect_ws_clients(g_server, fds);
+        if (count == 0) {
+            continue;    // nobody listening: skip building the JSON at all
+        }
+
+        shared_state_copy(*g_deps.shared, *state);
+        const auto json = build_state_json(*state);
+
+        httpd_ws_frame_t frame{};
+        frame.type = HTTPD_WS_TYPE_TEXT;
+        frame.payload = reinterpret_cast<std::uint8_t*>(const_cast<char*>(json.c_str()));
+        frame.len = json.size();
+
+        for (std::size_t i = 0; i < count; ++i) {
+            // Synchronous send from our own task (not a request context) is fine here: this task
+            // does nothing else, so blocking briefly on a slow client cannot stall the simulation
+            // or other HTTP clients.
+            httpd_ws_send_frame_async(g_server, fds[i], &frame);
+        }
+    }
+}
