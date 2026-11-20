@@ -2,6 +2,7 @@ idf_component_register(
     SRCS
         "app_main.cpp"
         "control_queue.cpp"
+        "psram_new.cpp"
         "resource_monitor.cpp"
         "shared_state.cpp"
         "simulation_task.cpp"

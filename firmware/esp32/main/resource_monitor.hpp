@@ -15,6 +15,7 @@ struct ResourceMetrics {
     std::int64_t uptime_us{};
     std::size_t free_heap_internal{};
     std::size_t min_free_heap_internal{};    // lowest ever seen, i.e. the worst case so far
+    std::size_t largest_free_block_internal{};
     std::size_t free_heap_psram{};
     std::size_t min_free_heap_psram{};
     std::uint32_t task_count{};

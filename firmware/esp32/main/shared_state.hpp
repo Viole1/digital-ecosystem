@@ -41,6 +41,7 @@ struct PublicState {
     int ticks_per_second{};
     double light_fraction{};          // 0..1, light energy left in the world
     double chemical_fraction{};       // 0..1, chemical energy left in the world
+    std::uint32_t lineage_records{};  // records kept by LineageTracker (the family tree of the living)
     std::size_t organism_count{};     // <= MaxSnapshotOrganisms, see above
     std::array<OrganismView, MaxSnapshotOrganisms> organisms{};
 };

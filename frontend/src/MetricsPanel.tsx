@@ -26,6 +26,8 @@ export function MetricsPanel({ base }: { base: string }) {
           <dd>
             {kb(metrics.free_heap_internal)} / {kb(metrics.min_free_heap_internal)}
           </dd>
+          <dt>Наибольший свободный блок (internal)</dt>
+          <dd>{kb(metrics.largest_free_block_internal)}</dd>
           <dt>PSRAM (свободно / мин.)</dt>
           <dd>
             {kb(metrics.free_heap_psram)} / {kb(metrics.min_free_heap_psram)}

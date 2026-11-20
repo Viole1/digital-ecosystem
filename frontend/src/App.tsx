@@ -71,6 +71,8 @@ export function App() {
                 <dd>{(state.light_fraction * 100).toFixed(1)}%</dd>
                 <dt>Химия</dt>
                 <dd>{(state.chemical_fraction * 100).toFixed(1)}%</dd>
+                <dt>Записей родословной</dt>
+                <dd>{state.lineage_records}</dd>
                 <dt>Статус</dt>
                 <dd>{state.auto_paused ? "авто-пауза" : state.paused ? "пауза" : "идёт"}</dd>
               </dl>

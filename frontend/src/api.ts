@@ -18,6 +18,7 @@ export interface SimState {
   ticks_per_second: number;
   light_fraction: number;
   chemical_fraction: number;
+  lineage_records: number;
   world_width: number;
   world_height: number;
   organisms: Organism[];
@@ -27,6 +28,7 @@ export interface Metrics {
   uptime_ms: number;
   free_heap_internal: number;
   min_free_heap_internal: number;
+  largest_free_block_internal: number;
   free_heap_psram: number;
   min_free_heap_psram: number;
   task_count: number;

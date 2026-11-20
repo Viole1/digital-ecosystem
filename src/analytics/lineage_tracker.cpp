@@ -57,6 +57,30 @@ std::vector<const LineageRecord*> LineageTracker::ancestry(std::uint64_t organis
     return chain;
 }
 
+void LineageTracker::retain_ancestry_of(const std::vector<std::uint64_t>& living_ids) {
+    std::vector<bool> keep(records_.size(), false);
+
+    for (const auto id : living_ids) {
+        // Stops at the first already-kept record: everything above it was marked by an earlier walk.
+        for (auto index = index_of(id); index < records_.size() && !keep[index];
+             index = index_of(records_[index].parent_id)) {
+            keep[index] = true;
+        }
+    }
+
+    std::size_t kept = 0;
+    for (std::size_t i = 0; i < records_.size(); ++i) {
+        if (keep[i]) {
+            if (kept != i) {
+                records_[kept] = std::move(records_[i]);
+            }
+            ++kept;
+        }
+    }
+    records_.resize(kept);
+    records_.shrink_to_fit();
+}
+
 void write_lineage_csv_header(std::ostream& out) {
     out << "organism_id,parent_id,generation,birth_tick,death_tick,mutations\n";
 }

@@ -103,6 +103,9 @@ void wifi_manager_start(const WifiManagerConfig& config) {
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
+    // Modem sleep (the default) holds frames until the next beacon, which stretched a WebSocket
+    // broadcast to ~1 s per client; the board is USB/mains powered, so favour latency.
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 
     ESP_LOGI(Tag, "connecting to SSID \"%s\"", CONFIG_DIGITAL_ECOSYSTEM_WIFI_SSID);
 }

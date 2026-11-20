@@ -36,5 +36,11 @@ CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
 CONFIG_FREERTOS_UNICORE=n
 CONFIG_FREERTOS_HZ=1000
 
+# --- Performance ---
+# Measured on hardware: with the default -Og at 160 MHz a tick of ~90 organisms took ~44 ms, so the
+# simulation could not reach the default 32 ticks/s. -O2 at 240 MHz is the cheapest fix.
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+
 # --- Logging ---
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y

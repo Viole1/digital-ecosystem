@@ -72,6 +72,7 @@ void memory_guard_task(void* arg) {
             metrics.uptime_us = esp_timer_get_time();
             metrics.free_heap_internal = free_internal;
             metrics.min_free_heap_internal = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+            metrics.largest_free_block_internal = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
             metrics.free_heap_psram = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
             metrics.min_free_heap_psram = heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM);
             metrics.task_count = uxTaskGetNumberOfTasks();

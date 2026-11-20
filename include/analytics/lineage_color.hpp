@@ -31,9 +31,9 @@ OrganismColor hue_to_rgb(float hue, float saturation, float value);
 // a color that drifts away and vanishes marks a failed mutation.
 //
 // Attach to the Simulation as an observer before the first organism is added, exactly like
-// LineageTracker (the two are usually attached together). Colors are cached forever, same
-// growth profile as LineageTracker, so a lookup is O(1) after the organism's birth has been
-// observed once.
+// LineageTracker (the two are usually attached together). Colors are cached until retain_only() is
+// called (the desktop tools never do, so there the growth profile equals LineageTracker's), so a
+// lookup is O(1) after the organism's birth has been observed once.
 class LineageColorTracker : public SimulationObserver {
 public:
     // Rebuilds the cache from existing records, e.g. the LineageTracker of a loaded snapshot,
@@ -45,6 +45,11 @@ public:
 
     // Black if the organism's birth was never observed.
     OrganismColor color_of(std::uint64_t organism_id) const;
+
+    // Forgets the colors of every organism except `living_ids`, so the cache is bounded by the
+    // population instead of by every birth ever. Call it only between ticks: a child's color is
+    // derived from its parent's, and the parent must still be cached when the child is born.
+    void retain_only(const std::vector<std::uint64_t>& living_ids);
 
 private:
     void record_birth(std::uint64_t organism_id, std::uint64_t parent_id, bool mutated) noexcept;

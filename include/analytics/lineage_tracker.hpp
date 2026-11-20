@@ -39,6 +39,11 @@ public:
     // Same pointer lifetime as find().
     std::vector<const LineageRecord*> ancestry(std::uint64_t organism_id) const;
 
+    // Drops every record that is neither one of `living_ids` nor an ancestor of one of them, so
+    // memory is bounded by the living population's family tree instead of by every birth ever.
+    // Invalidates pointers returned by find()/ancestry(); the remaining records keep their order.
+    void retain_ancestry_of(const std::vector<std::uint64_t>& living_ids);
+
 private:
     // records().size() if the id is unknown.
     std::size_t index_of(std::uint64_t organism_id) const;

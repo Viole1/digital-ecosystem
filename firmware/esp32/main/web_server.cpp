@@ -22,6 +22,8 @@
 #include <memory>
 #include <string>
 
+#include "lwip/sockets.h"
+
 namespace {
 
 constexpr const char* Tag = "web_server";
@@ -37,16 +39,17 @@ WebServerDeps g_deps{};
 std::string build_state_json(const PublicState& state) {
     std::string json;
     json.reserve(96 + state.organism_count * 96);
-    char buf[320];
+    char buf[384];
 
     std::snprintf(buf, sizeof(buf),
         "{\"tick\":%llu,\"population\":%u,\"max_population\":%u,\"paused\":%s,\"auto_paused\":%s,"
         "\"ticks_per_second\":%d,\"light_fraction\":%.4f,\"chemical_fraction\":%.4f,"
-        "\"world_width\":%d,\"world_height\":%d,\"organisms\":[",
+        "\"lineage_records\":%u,\"world_width\":%d,\"world_height\":%d,\"organisms\":[",
         static_cast<unsigned long long>(state.tick), static_cast<unsigned>(state.population),
         static_cast<unsigned>(state.max_population),
         state.paused ? "true" : "false", state.auto_paused ? "true" : "false",
         state.ticks_per_second, state.light_fraction, state.chemical_fraction,
+        static_cast<unsigned>(state.lineage_records),
         CONFIG_DIGITAL_ECOSYSTEM_WORLD_WIDTH, CONFIG_DIGITAL_ECOSYSTEM_WORLD_HEIGHT);
     json += buf;
 
@@ -68,14 +71,16 @@ std::string build_state_json(const PublicState& state) {
 }
 
 std::string build_metrics_json(const ResourceMetrics& metrics) {
-    char buf[384];
+    char buf[448];
     std::snprintf(buf, sizeof(buf),
         "{\"uptime_ms\":%lld,\"free_heap_internal\":%u,\"min_free_heap_internal\":%u,"
+        "\"largest_free_block_internal\":%u,"
         "\"free_heap_psram\":%u,\"min_free_heap_psram\":%u,\"task_count\":%u,"
         "\"simulation_task_stack_headroom\":%u,\"wifi_connected\":%s,\"wifi_rssi\":%d,"
         "\"heap_guard_engaged\":%s}",
         static_cast<long long>(metrics.uptime_us / 1000),
         static_cast<unsigned>(metrics.free_heap_internal), static_cast<unsigned>(metrics.min_free_heap_internal),
+        static_cast<unsigned>(metrics.largest_free_block_internal),
         static_cast<unsigned>(metrics.free_heap_psram), static_cast<unsigned>(metrics.min_free_heap_psram),
         static_cast<unsigned>(metrics.task_count), static_cast<unsigned>(metrics.simulation_task_stack_headroom),
         metrics.wifi_connected ? "true" : "false", metrics.wifi_rssi,
@@ -115,6 +120,14 @@ bool extract_json_int(const std::string& body, const char* key, int& out) {
 }
 
 // --- WebSocket clients ---
+
+// A WebSocket frame goes out as a small header write followed by the payload; with Nagle enabled
+// the payload waits for the client's delayed ACK of the header (~200 ms per frame per client).
+esp_err_t enable_tcp_nodelay(httpd_handle_t /*server*/, int socket_fd) {
+    const int enable = 1;
+    setsockopt(socket_fd, IPPROTO_TCP, TCP_NODELAY, &enable, sizeof(enable));
+    return ESP_OK;
+}
 
 // Upper bound on simultaneously open sockets (WebSocket viewers plus a few for plain REST calls).
 constexpr std::size_t MaxWsClients = 4;
@@ -299,6 +312,7 @@ bool web_server_start(const WebServerDeps& deps) {
     config.server_port = CONFIG_DIGITAL_ECOSYSTEM_HTTP_PORT;
     config.uri_match_fn = httpd_uri_match_wildcard;
     config.max_open_sockets = MaxOpenSockets;
+    config.open_fn = enable_tcp_nodelay;
     config.lru_purge_enable = true;                // a stale tab must not lock the board out
     config.stack_size = 6144;                      // JSON building needs a bit more than default
     // Keeps the server off the simulation's dedicated core (see app_main.cpp), as requested: the

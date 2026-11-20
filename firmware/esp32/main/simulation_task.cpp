@@ -14,15 +14,33 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
+#include <vector>
 
 namespace {
 
 constexpr const char* Tag = "simulation_task";
 
-// Maximum ticks processed in one loop iteration. Bounds how long the shared mutex (and therefore
-// any waiting HTTP handler) can be held in one go, even if the task was starved for a while and
-// tick_budget built up a large backlog; the rest is simply caught up over following iterations.
+// Cap on the backlog of ticks owed to the requested rate. If ticks are slower than requested the
+// simulation simply runs as fast as it can instead of building up an ever-growing debt.
 constexpr float MaxTicksPerIteration = 64.0f;
+
+// Longest the shared mutex is held for ticking in one go; see the comment at its use.
+constexpr std::int64_t MaxLockHoldUs = 20'000;
+
+// Lineage records and cached colors are otherwise kept for every organism ever born (about 17
+// births/s at the default settings). Pruning them to the living population's family tree every
+// this many ticks keeps memory bounded; between prunes at most a few hundred births accumulate.
+constexpr std::uint64_t PruneIntervalTicks = 256;
+
+void prune_history(const Simulation& simulation, LineageTracker& lineage, LineageColorTracker& colors) {
+    std::vector<std::uint64_t> living;
+    living.reserve(simulation.organisms().size());
+    for (const auto& organism : simulation.organisms()) {
+        living.push_back(organism.id);
+    }
+    lineage.retain_ancestry_of(living);
+    colors.retain_only(living);
+}
 
 double energy_fraction(const World& world, ResourceType type) {
     const auto capacity = static_cast<double>(world.cells(type).size())
@@ -34,6 +52,7 @@ void publish_state(
     PublicState& state,
     const Simulation& simulation,
     const LineageColorTracker& colors,
+    const LineageTracker& lineage,
     bool paused,
     bool auto_paused,
     int ticks_per_second
@@ -46,6 +65,7 @@ void publish_state(
     state.ticks_per_second = ticks_per_second;
     state.light_fraction = energy_fraction(simulation.world(), ResourceType::Light);
     state.chemical_fraction = energy_fraction(simulation.world(), ResourceType::Chemical);
+    state.lineage_records = static_cast<std::uint32_t>(lineage.records().size());
 
     const auto& organisms = simulation.organisms();
     state.organism_count = std::min(organisms.size(), MaxSnapshotOrganisms);
@@ -100,6 +120,7 @@ void simulation_task(void* arg) {
     int ticks_per_second = CONFIG_DIGITAL_ECOSYSTEM_TICK_RATE_HZ;
     int forced_steps = 0;
     float tick_budget = 0.0f;
+    std::uint64_t last_prune_tick = simulation.current_tick();
     std::int64_t last_wake_us = esp_timer_get_time();
 
     ESP_LOGI(Tag, "simulation started: %dx%d world, population cap %d, %d ticks/s",
@@ -138,20 +159,25 @@ void simulation_task(void* arg) {
             tick_budget = 0.0f;    // don't let a long pause turn into a burst of ticks on resume
         }
 
+        bool behind = false;
         {
             // Holds the mutex for the whole tick batch, not just the snapshot copy: anyone
             // reading `simulation`/`lineage`/`colors` directly (the organism detail endpoint)
-            // must never observe them mid-tick, and a tick batch is always short (see
-            // MaxTicksPerIteration) so this never stalls a reader for long.
+            // must never observe them mid-tick. The batch is cut off after MaxLockHoldUs so that
+            // readers (the WebSocket broadcast, REST handlers) are never starved when ticks are
+            // slower than the requested rate; the remaining ticks run in the next iteration.
             SharedStateLock lock(shared);
+            const std::int64_t lock_start_us = esp_timer_get_time();
+            const auto out_of_time = [&] { return esp_timer_get_time() - lock_start_us >= MaxLockHoldUs; };
 
             try {
-                while (forced_steps > 0) {
+                while (forced_steps > 0 && !out_of_time()) {
                     simulation.tick();
                     --forced_steps;
                 }
-                for (; tick_budget >= 1.0f; tick_budget -= 1.0f) {
+                while (tick_budget >= 1.0f && !out_of_time()) {
                     simulation.tick();
+                    tick_budget -= 1.0f;
                 }
             } catch (const std::exception& error) {
                 // A tick should never throw in normal operation; if one does (e.g. an invariant
@@ -163,10 +189,17 @@ void simulation_task(void* arg) {
                 forced_steps = 0;
                 tick_budget = 0.0f;
             }
+            behind = forced_steps > 0 || tick_budget >= 1.0f;
 
-            publish_state(shared.state, simulation, colors, paused, auto_paused, ticks_per_second);
+            if (simulation.current_tick() - last_prune_tick >= PruneIntervalTicks) {
+                prune_history(simulation, lineage, colors);
+                last_prune_tick = simulation.current_tick();
+            }
+
+            publish_state(shared.state, simulation, colors, lineage, paused, auto_paused, ticks_per_second);
         }
 
-        vTaskDelay(pdMS_TO_TICKS(10));
+        // A short sleep (instead of none) is what actually lets a waiting reader take the mutex.
+        vTaskDelay(pdMS_TO_TICKS(behind ? 1 : 10));
     }
 }

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace {
 
@@ -89,8 +90,8 @@ void LineageColorTracker::on_organism_born(const OrganismBorn& event) noexcept {
 }
 
 void LineageColorTracker::on_organism_died(const OrganismDied&) noexcept {
-    // Colors are kept forever so a legend or an inspector can still show the color of a
-    // dead ancestor; same lifetime as LineageTracker's records.
+    // Colors are kept so a legend or an inspector can still show the color of a dead ancestor,
+    // until the owner decides to bound memory with retain_only().
 }
 
 OrganismColor LineageColorTracker::color_of(std::uint64_t organism_id) const {
@@ -99,4 +100,15 @@ OrganismColor LineageColorTracker::color_of(std::uint64_t organism_id) const {
         return { 0, 0, 0 };
     }
     return hue_to_rgb(it->second, 0.82f, 0.95f);
+}
+
+void LineageColorTracker::retain_only(const std::vector<std::uint64_t>& living_ids) {
+    std::unordered_map<std::uint64_t, float> kept;
+    kept.reserve(living_ids.size());
+    for (const auto id : living_ids) {
+        if (const auto it = hue_by_id_.find(id); it != hue_by_id_.end()) {
+            kept.emplace(id, it->second);
+        }
+    }
+    hue_by_id_ = std::move(kept);
 }

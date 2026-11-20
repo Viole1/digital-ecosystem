@@ -1,4 +1,5 @@
 #include "analytics/evolution_analytics.hpp"
+#include "analytics/lineage_color.hpp"
 #include "analytics/lineage_tracker.hpp"
 #include "analytics/organism_inspector.hpp"
 #include "core/energy_costs.hpp"
@@ -1276,6 +1277,41 @@ void test_lineage_without_mutations_and_deaths() {
     CHECK(!lineage.records()[1].death_tick);
 }
 
+void test_lineage_retain_ancestry_of() {
+    // 1 -> 2 -> 4 (alive), 1 -> 3 (dead end), 5 is an unrelated dead founder, 6 is alive.
+    std::vector<LineageRecord> records{
+        { .organism_id = 1, .parent_id = 0 }, { .organism_id = 2, .parent_id = 1, .generation = 1 },
+        { .organism_id = 3, .parent_id = 1, .generation = 1 }, { .organism_id = 4, .parent_id = 2, .generation = 2 },
+        { .organism_id = 5, .parent_id = 0 }, { .organism_id = 6, .parent_id = 0 } };
+    LineageTracker lineage(std::move(records));
+
+    lineage.retain_ancestry_of({ 4, 6 });
+
+    CHECK(lineage.records().size() == 4);
+    CHECK(lineage.find(3) == nullptr && lineage.find(5) == nullptr);
+    const auto chain = lineage.ancestry(4);
+    CHECK(chain.size() == 3 && chain[0]->organism_id == 1 && chain[2]->organism_id == 4);
+    CHECK(lineage.find(6) != nullptr);
+
+    lineage.retain_ancestry_of({});
+    CHECK(lineage.records().empty());
+}
+
+void test_lineage_color_retain_only() {
+    std::vector<LineageRecord> records{
+        { .organism_id = 1, .parent_id = 0 }, { .organism_id = 2, .parent_id = 1, .generation = 1 },
+        { .organism_id = 3, .parent_id = 1, .generation = 1 } };
+    LineageColorTracker colors(records);
+    const auto kept = colors.color_of(2);
+
+    colors.retain_only({ 2 });
+
+    const auto after = colors.color_of(2);
+    CHECK(after.r == kept.r && after.g == kept.g && after.b == kept.b);
+    const auto forgotten = colors.color_of(3);
+    CHECK(forgotten.r == 0 && forgotten.g == 0 && forgotten.b == 0);    // black = unknown organism
+}
+
 void test_lineage_csv() {
     LineageRecord record{ .organism_id = 2, .parent_id = 1, .generation = 1, .birth_tick = 5 };
     record.changes.push_back({ 1, { Opcode::Nop, 0, 0, 0 }, { Opcode::Halt, 0, 0, 0 } });
@@ -1788,6 +1824,8 @@ int main() {
     test_diff_genomes_of_different_length();
     test_lineage_records_births_and_mutations();
     test_lineage_without_mutations_and_deaths();
+    test_lineage_retain_ancestry_of();
+    test_lineage_color_retain_only();
     test_lineage_csv();
     test_inspector_describes_organism_and_lineage();
     test_strategy_index();
