@@ -2,3 +2,7 @@
 nvs,        data, nvs,      0x9000,   0x6000,
 phy_init,   data, phy,      0xf000,   0x1000,
 factory,    app,  factory,  0x10000,  0x300000,
+# Rotating-slot store for the simulation's own snapshot format (see snapshot_store.hpp): 8 slots of
+# 128 KB each. Only ever written outside the simulation's lock, every
+# DIGITAL_ECOSYSTEM_SNAPSHOT_INTERVAL_TICKS ticks, and on extinction just before reseeding.
+snapshot,   data, 0x40,     0x310000, 0x100000,

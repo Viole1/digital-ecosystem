@@ -79,9 +79,23 @@ private:
 	std::uint64_t next_organism_id_{ 1 };
 	std::uint64_t current_tick_{};
 
+	// Reused every tick by service_order() instead of being allocated anew: the ids it holds are
+	// overwritten in place, so a tick only pays for growing this buffer the first time the
+	// population reaches a new high, not on every single tick.
+	mutable std::vector<std::uint64_t> order_;
+
+	// How many living (energy > 0) organisms occupy each cell, indexed by crowd_index(position).
+	// Rebuilt once per tick (see rebuild_crowd_counts()) instead of being recomputed by scanning
+	// every organism on every SENSE: that scan used to dominate tick() for larger populations.
+	// Consequence: crowd sensing reflects the layout at the start of the tick, not actions taken
+	// earlier in the same tick by other organisms (energy sensing is unaffected, it reads the
+	// world grid directly and is always live). move() keeps this snapshot in sync for an
+	// organism's own moves, so an organism always correctly excludes itself from its own cell.
+	std::vector<std::uint16_t> crowd_counts_;
+
 	Organism* find_organism(std::uint64_t organism_id);
 
-	std::vector<std::uint64_t> service_order() const;
+	const std::vector<std::uint64_t>& service_order() const;
 
 	void service_organism(Organism& organism);
 
@@ -89,6 +103,9 @@ private:
 
 	// What the organism can see: its own cell and the four neighbors.
 	VMContext look_around(const Organism& organism) const;
+
+	std::size_t crowd_index(Position position) const noexcept;
+	void rebuild_crowd_counts();
 
 	void harvest(
 		Organism& organism,

@@ -8,11 +8,14 @@
 // control_queue.hpp). Pausing from the web UI, or from the memory guard, only ever enqueues a
 // command; the simulation task is the one that decides when to actually apply it.
 #include "control_queue.hpp"
+#include "history_buffer.hpp"
 #include "resource_monitor.hpp"
 #include "shared_state.hpp"
 #include "simulation_task.hpp"
 #include "web_server.hpp"
 #include "wifi_manager.hpp"
+
+#include "sdkconfig.h"
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -24,11 +27,12 @@ constexpr const char* Tag = "app_main";
 
 SharedState g_shared{};
 ResourceMonitor g_monitor{};
+HistoryBuffer g_history{};
 QueueHandle_t g_control_queue{};
 TaskHandle_t g_simulation_task_handle{};
 
 void on_wifi_connected(void*) {
-    const WebServerDeps deps{ &g_shared, &g_monitor, g_control_queue };
+    const WebServerDeps deps{ &g_shared, &g_monitor, &g_history, g_control_queue };
     web_server_start(deps);
 }
 
@@ -45,9 +49,10 @@ extern "C" void app_main() {
 
     shared_state_init(g_shared);
     resource_monitor_init(g_monitor);
+    history_buffer_init(g_history, CONFIG_DIGITAL_ECOSYSTEM_HISTORY_CAPACITY);
     g_control_queue = create_control_queue();
 
-    static SimulationTaskArgs sim_args{ &g_shared, g_control_queue };
+    static SimulationTaskArgs sim_args{ &g_shared, g_control_queue, &g_monitor, &g_history };
     xTaskCreatePinnedToCore(
         simulation_task, "simulation", 8192, &sim_args,
         /*priority=*/5, &g_simulation_task_handle, /*core=*/1

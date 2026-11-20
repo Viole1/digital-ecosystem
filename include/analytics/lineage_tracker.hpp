@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <ostream>
 #include <vector>
@@ -39,10 +40,15 @@ public:
     // Same pointer lifetime as find().
     std::vector<const LineageRecord*> ancestry(std::uint64_t organism_id) const;
 
-    // Drops every record that is neither one of `living_ids` nor an ancestor of one of them, so
-    // memory is bounded by the living population's family tree instead of by every birth ever.
+    // Pass as max_depth to retain_ancestry_of() for no limit (keep full ancestry chains).
+    static constexpr std::size_t UnlimitedDepth = std::numeric_limits<std::size_t>::max();
+
+    // Drops every record that is neither one of `living_ids` nor among the `max_depth` nearest
+    // ancestors of one of them (the organism itself counts as depth 1), so memory is bounded by the
+    // living population and a fixed lineage depth instead of growing with every birth ever -- this is
+    // what keeps long-running simulations (e.g. the ESP32's) from needing unbounded PSRAM for history.
     // Invalidates pointers returned by find()/ancestry(); the remaining records keep their order.
-    void retain_ancestry_of(const std::vector<std::uint64_t>& living_ids);
+    void retain_ancestry_of(const std::vector<std::uint64_t>& living_ids, std::size_t max_depth = UnlimitedDepth);
 
 private:
     // records().size() if the id is unknown.

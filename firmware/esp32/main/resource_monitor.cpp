@@ -2,10 +2,13 @@
 
 #include "sdkconfig.h"
 
+#include "driver/temperature_sensor.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+
+#include <cmath>
 
 namespace {
 
@@ -24,11 +27,31 @@ private:
     SemaphoreHandle_t mutex_;
 };
 
+// Installed once by resource_monitor_init() and read once a second by memory_guard_task; nullptr
+// if installation failed (e.g. already claimed by something else), in which case readings are
+// simply skipped and the metric stays at its NaN default -- never fatal to the simulation.
+temperature_sensor_handle_t g_temperature_sensor{nullptr};
+
 } // namespace
 
 void resource_monitor_init(ResourceMonitor& monitor) {
     monitor.mutex = xSemaphoreCreateMutex();
     monitor.metrics = ResourceMetrics{};
+    monitor.metrics.chip_temperature_c = std::nanf("");
+
+    // 10-80 degC covers normal indoor operation with margin and lands in the sensor's most
+    // accurate predefined range (error < 1 degC); see docs/esp32-autonomy.md for measured values.
+    const temperature_sensor_config_t config = TEMPERATURE_SENSOR_CONFIG_DEFAULT(10, 80);
+    if (temperature_sensor_install(&config, &g_temperature_sensor) != ESP_OK) {
+        ESP_LOGW(Tag, "temperature sensor install failed; chip_temperature_c will stay unavailable");
+        g_temperature_sensor = nullptr;
+        return;
+    }
+    if (temperature_sensor_enable(g_temperature_sensor) != ESP_OK) {
+        ESP_LOGW(Tag, "temperature sensor enable failed; chip_temperature_c will stay unavailable");
+        temperature_sensor_uninstall(g_temperature_sensor);
+        g_temperature_sensor = nullptr;
+    }
 }
 
 ResourceMetrics resource_monitor_copy(ResourceMonitor& monitor) {
@@ -66,6 +89,11 @@ void memory_guard_task(void* arg) {
         wifi_ap_record_t ap_info{};
         const bool wifi_ok = esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK;
 
+        float temperature_c = std::nanf("");
+        if (g_temperature_sensor != nullptr) {
+            temperature_sensor_get_celsius(g_temperature_sensor, &temperature_c);
+        }
+
         {
             MonitorLock lock(*args->monitor);
             auto& metrics = args->monitor->metrics;
@@ -82,6 +110,7 @@ void memory_guard_task(void* arg) {
             metrics.wifi_connected = wifi_ok;
             metrics.wifi_rssi = wifi_ok ? ap_info.rssi : 0;
             metrics.heap_guard_engaged = guard_engaged;
+            metrics.chip_temperature_c = temperature_c;
         }
 
         vTaskDelay(pdMS_TO_TICKS(1000));

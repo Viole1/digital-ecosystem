@@ -1,5 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { fetchMetrics, fetchState, wsUrl, type Metrics, type SimState } from "./api";
+import {
+  fetchHistory,
+  fetchMetrics,
+  fetchState,
+  wsUrl,
+  type HistoryResponse,
+  type Metrics,
+  type SimState,
+} from "./api";
 
 export type Transport = "ws" | "poll";
 export type LinkStatus = "idle" | "connecting" | "live" | "error";
@@ -134,4 +142,41 @@ export function useMetrics(base: string, intervalMs: number) {
   }, [base, intervalMs]);
 
   return { metrics, error };
+}
+
+// Long-term memory/population trend, kept by the ESP32 itself (see history_buffer.hpp) so it
+// survives a closed browser tab. Polled much less often than metrics/state: a new sample only
+// ever appears once per `interval_s` seconds on the device, so refetching more often than that
+// would just return the same data.
+export function useHistory(base: string, pollMs: number) {
+  const [history, setHistory] = useState<HistoryResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setHistory(null);
+    setError(null);
+    if (!base) return;
+
+    let disposed = false;
+    let timer: number | undefined;
+    const tick = async () => {
+      try {
+        const next = await fetchHistory(base);
+        if (!disposed) {
+          setHistory(next);
+          setError(null);
+        }
+      } catch (e) {
+        if (!disposed) setError(e instanceof Error ? e.message : String(e));
+      }
+      if (!disposed) timer = window.setTimeout(tick, pollMs);
+    };
+    void tick();
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+    };
+  }, [base, pollMs]);
+
+  return { history, error };
 }

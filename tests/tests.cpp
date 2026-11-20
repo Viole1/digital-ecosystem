@@ -616,6 +616,30 @@ void test_statistics_count_births_and_mutations() {
     CHECK(mutating.statistics().mutated_births == 1);
 }
 
+void test_statistics_track_peaks_even_after_decline() {
+    const auto program = encode_program({
+        {Opcode::Replicate, 0, 0, 0},
+        {Opcode::Halt, 0, 0, 0},
+    });
+
+    Simulation sim({ .mutation = { .probability_ppm = 0 } }, Environment{ 0, 100, 0, 0 });
+    sim.add_organism(program);
+    CHECK(sim.statistics().peak_population == 1);
+    CHECK(sim.statistics().max_generation_reached == 0);
+
+    sim.tick();
+    CHECK(sim.statistics().peak_population == 2);
+    CHECK(sim.statistics().max_generation_reached == 1);
+
+    // Both are high-water marks: they must not drop even once the population shrinks again,
+    // which is what makes them useful for an end-of-run summary (see SimulationStatistics).
+    while (!sim.organisms().empty()) {
+        sim.tick();
+    }
+    CHECK(sim.statistics().peak_population == 2);
+    CHECK(sim.statistics().max_generation_reached == 1);
+}
+
 void test_statistics_count_deaths_and_errors() {
     const auto halt = encode_program({ {Opcode::Halt, 0, 0, 0} });
 
@@ -1297,6 +1321,29 @@ void test_lineage_retain_ancestry_of() {
     CHECK(lineage.records().empty());
 }
 
+void test_lineage_retain_ancestry_of_respects_depth_limit() {
+    // 1 -> 2 -> 4, three generations deep, 4 alive.
+    std::vector<LineageRecord> records{
+        { .organism_id = 1, .parent_id = 0 }, { .organism_id = 2, .parent_id = 1, .generation = 1 },
+        { .organism_id = 4, .parent_id = 2, .generation = 2 } };
+    LineageTracker lineage(std::move(records));
+
+    // Keeping only the two nearest generations (4 itself and its parent) drops the oldest
+    // ancestor even though it is still part of 4's family tree.
+    lineage.retain_ancestry_of({ 4 }, 2);
+
+    CHECK(lineage.records().size() == 2);
+    CHECK(lineage.find(1) == nullptr);
+    CHECK(lineage.find(2) != nullptr && lineage.find(4) != nullptr);
+
+    // The default (no second argument) keeps the full chain.
+    LineageTracker unlimited(std::vector<LineageRecord>{
+        { .organism_id = 1, .parent_id = 0 }, { .organism_id = 2, .parent_id = 1, .generation = 1 },
+        { .organism_id = 4, .parent_id = 2, .generation = 2 } });
+    unlimited.retain_ancestry_of({ 4 });
+    CHECK(unlimited.records().size() == 3);
+}
+
 void test_lineage_color_retain_only() {
     std::vector<LineageRecord> records{
         { .organism_id = 1, .parent_id = 0 }, { .organism_id = 2, .parent_id = 1, .generation = 1 },
@@ -1684,7 +1731,7 @@ void test_damaged_snapshots_are_rejected() {
         return copy;
     };
 
-    CHECK(rejects_snapshot(replace("world 24 16", "world 0 16")));        // an empty world
+    CHECK(rejects_snapshot(replace("world 32 20", "world 0 20")));        // an empty world
     CHECK(rejects_snapshot(replace("config 100", "config -100")));        // a negative number
     CHECK(rejects_snapshot(replace("config 100", "config 0")));           // an impossible configuration
     CHECK(rejects_snapshot(replace("mutation 5000 1", "mutation 5000 7"))); // an unknown mutation mode
@@ -1726,6 +1773,18 @@ void test_simulation_rejects_inconsistent_state() {
     auto broken_genome = good;
     broken_genome.organisms.front().genome.instructions.pop_back();
     CHECK(rejects(broken_genome));
+}
+
+void test_demo_scenario_uses_both_resources() {
+    // The demo world has real springs of both resources, and a chemical farmer among its founders,
+    // so a short run should harvest energy of both kinds (not just light).
+    const auto start = make_demo_snapshot();
+    CHECK(start.simulation.world.total_energy(ResourceType::Chemical) > 0);
+
+    const auto after = advance(start, 300);
+    const auto& harvested = after.simulation.statistics.energy_harvested;
+    CHECK(harvested[static_cast<std::size_t>(ResourceType::Light)] > 0);
+    CHECK(harvested[static_cast<std::size_t>(ResourceType::Chemical)] > 0);
 }
 
 void test_replay_reproduces_the_experiment() {
@@ -1814,6 +1873,7 @@ int main() {
     test_random_genomes_are_safe_for_vm();
 
     test_statistics_count_births_and_mutations();
+    test_statistics_track_peaks_even_after_decline();
     test_statistics_count_deaths_and_errors();
     test_snapshot();
     test_shannon_diversity();
@@ -1825,6 +1885,7 @@ int main() {
     test_lineage_records_births_and_mutations();
     test_lineage_without_mutations_and_deaths();
     test_lineage_retain_ancestry_of();
+    test_lineage_retain_ancestry_of_respects_depth_limit();
     test_lineage_color_retain_only();
     test_lineage_csv();
     test_inspector_describes_organism_and_lineage();
@@ -1842,6 +1903,7 @@ int main() {
     test_snapshot_keeps_schedules_and_pending_requests();
     test_damaged_snapshots_are_rejected();
     test_simulation_rejects_inconsistent_state();
+    test_demo_scenario_uses_both_resources();
     test_replay_reproduces_the_experiment();
     test_valid_operands_mutation_keeps_opcodes_valid();
     test_valid_operands_mutation_keeps_resource_direction_and_look_valid();

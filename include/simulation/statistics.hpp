@@ -19,4 +19,10 @@ struct SimulationStatistics {
 	// Sums over organisms that have already died (completed life cycles).
 	std::uint64_t dead_lifespan_sum{};
 	std::uint64_t dead_offspring_sum{};
+
+	// High-water marks. Unlike the population/generation of the organisms currently alive (see
+	// PopulationSnapshot), these never drop back down, so they still describe a run accurately
+	// after everyone has died -- e.g. for an end-of-run summary once the population hits zero.
+	std::uint64_t max_generation_reached{};
+	std::uint64_t peak_population{};
 };

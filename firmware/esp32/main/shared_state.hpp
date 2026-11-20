@@ -1,6 +1,7 @@
 #pragma once
 
 #include "analytics/lineage_color.hpp"
+#include "simulation/statistics.hpp"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -28,6 +29,14 @@ struct OrganismView {
     OrganismColor color{};
 };
 
+// Totals for one epoch (the time between two reseeds, see simulation_task.cpp): how long it ran
+// and the simulation's own cumulative counters at the moment the population hit zero. Reuses
+// SimulationStatistics instead of duplicating its fields, so both stay in sync automatically.
+struct EpochSummary {
+    std::uint64_t ticks{};    // current_tick() when the last organism died
+    SimulationStatistics statistics{};
+};
+
 // What the simulation looks like right now, as plain data with no heap allocations of its own.
 // The simulation task is the only writer; it is republished every loop iteration under the shared
 // mutex. Readers (HTTP/WebSocket handlers) take the mutex only long enough to copy this struct by
@@ -38,12 +47,39 @@ struct PublicState {
     std::uint32_t max_population{};
     bool paused{false};
     bool auto_paused{false};          // true while the memory guard is holding the pause
-    int ticks_per_second{};
+    int ticks_per_second{};            // the *target* rate; see achieved_ticks_per_second for reality
     double light_fraction{};          // 0..1, light energy left in the world
     double chemical_fraction{};       // 0..1, chemical energy left in the world
     std::uint32_t lineage_records{};  // records kept by LineageTracker (the family tree of the living)
     std::size_t organism_count{};     // <= MaxSnapshotOrganisms, see above
     std::array<OrganismView, MaxSnapshotOrganisms> organisms{};
+
+    // How the simulation is actually keeping up with ticks_per_second, resampled every ~15s (see
+    // RateWindowUs in simulation_task.cpp) and held steady between resamples. simulation_load is
+    // the fraction of that window spent inside Simulation::tick() itself -- deliberately *not* the
+    // whole core's CPU load, which would also include FreeRTOS bookkeeping this task does between
+    // ticks; close to 100% means the simulation is the bottleneck and achieved_ticks_per_second
+    // falls behind ticks_per_second, comfortably below it means there is CPU headroom to spare.
+    double achieved_ticks_per_second{};
+    double average_tick_time_us{};
+    double simulation_load_percent{};
+    double births_per_minute{};
+    double deaths_per_minute{};
+
+    // Live cumulative counters for the epoch in progress (mirrors last_epoch.statistics' shape,
+    // but keeps growing instead of being frozen at extinction) -- lets the frontend show things
+    // like mutation rate or average lifespan without waiting for the population to die out.
+    SimulationStatistics statistics{};
+    double average_generation{};             // mean generation across organisms alive right now
+    double average_energy{};                 // mean energy across organisms alive right now
+    double genetic_diversity_percent{};      // 0..100: distinct genomes among the living / population
+
+    // Counts reseeds since boot (0 until the first extinction). last_epoch is only meaningful once
+    // has_last_epoch is true; it then describes the epoch that just ended, for an end-of-run
+    // summary on the frontend -- the live counters above already belong to the new epoch.
+    std::uint32_t epoch{};
+    bool has_last_epoch{false};
+    EpochSummary last_epoch{};
 };
 
 class Simulation;

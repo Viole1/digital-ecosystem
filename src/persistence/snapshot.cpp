@@ -11,7 +11,7 @@
 namespace {
 
 constexpr const char* FormatName = "digital-ecosystem-snapshot";
-constexpr int FormatVersion = 1;
+constexpr int FormatVersion = 2;
 constexpr const char* ResourceNames[ResourceCount] = { "light", "chemical" };
 
 // ---- Small helpers ----
@@ -76,6 +76,8 @@ void visit_statistics(Statistics& statistics, Visit visit) {
     }
     visit(statistics.dead_lifespan_sum);
     visit(statistics.dead_offspring_sum);
+    visit(statistics.max_generation_reached);
+    visit(statistics.peak_population);
 }
 
 // Strict: no sign for unsigned types, no spaces, no overflow.

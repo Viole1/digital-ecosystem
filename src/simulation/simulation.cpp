@@ -115,6 +115,7 @@ void Simulation::add_organism(Genome genome, Position position) {
         .position = position
     });
     ++next_organism_id_;
+    statistics_.peak_population = std::max(statistics_.peak_population, static_cast<std::uint64_t>(organisms_.size()));
 
     notify_born({ .id = id, .parent_id = 0, .generation = 0, .tick = current_tick_, .changes = {} });
 }
@@ -156,10 +157,14 @@ void Simulation::tick() {
 
     // 2. Maintenance, aging and VM execution for organisms that exist now.
     // Offspring are created later in this tick and start acting on the next one.
-    const auto order = service_order();
+    const auto& order = service_order();
+
+    // Snapshot of who lives where, used by every look_around() call this tick (see crowd_counts_).
+    rebuild_crowd_counts();
 
     for (const auto id : order) {
-        service_organism(*find_organism(id));
+        auto* organism = find_organism(id);
+        service_organism(*organism);
     }
 
     // 3. Remove dead organisms and return part of their energy to the environment.
@@ -170,7 +175,11 @@ void Simulation::tick() {
 
     // 5. Requests that were not fulfilled are not carried over to the next tick.
     replication_requests_.clear();
+
+    statistics_.peak_population =
+        std::max(statistics_.peak_population, static_cast<std::uint64_t>(organisms_.size()));
 }
+
 
 Organism* Simulation::find_organism(std::uint64_t organism_id) {
     const auto it = std::find_if(
@@ -185,25 +194,26 @@ Organism* Simulation::find_organism(std::uint64_t organism_id) {
 }
 
 // Ids in ascending order, rotated each tick so that
-// no organism always acts first (and gets the resources first).
-std::vector<std::uint64_t> Simulation::service_order() const {
-    std::vector<std::uint64_t> order;
-    order.reserve(organisms_.size());
+// no organism always acts first (and gets the resources first). Reuses order_ across calls (see
+// its declaration): only the first few ticks after a population high actually grow the buffer.
+const std::vector<std::uint64_t>& Simulation::service_order() const {
+    order_.clear();
+    order_.reserve(organisms_.size());
 
     for (const auto& organism : organisms_) {
-        order.push_back(organism.id);
+        order_.push_back(organism.id);
     }
 
-    if (!order.empty()) {
-        const auto shift = (current_tick_ - 1) % order.size();
+    if (!order_.empty()) {
+        const auto shift = (current_tick_ - 1) % order_.size();
         std::rotate(
-            order.begin(),
-            order.begin() + static_cast<std::ptrdiff_t>(shift),
-            order.end()
+            order_.begin(),
+            order_.begin() + static_cast<std::ptrdiff_t>(shift),
+            order_.end()
         );
     }
 
-    return order;
+    return order_;
 }
 
 void Simulation::service_organism(Organism& organism) {
@@ -237,7 +247,8 @@ void Simulation::run_vm(Organism& organism) {
 
     // The budget covers the whole tick, even when the VM is resumed after an action.
     for (std::uint32_t budget = config_.instruction_budget_per_tick; budget > 0; --budget) {
-        const VMStepResult result = vm_.step(organism, look_around(organism));
+        const auto context = look_around(organism);
+        const VMStepResult result = vm_.step(organism, context);
 
         // An organism with a failed VM is never stepped again, so it is counted once.
         if (organism.state.status == VMStatus::Error) {
@@ -278,6 +289,22 @@ void Simulation::run_vm(Organism& organism) {
     }
 }
 
+std::size_t Simulation::crowd_index(Position position) const noexcept {
+    return static_cast<std::size_t>(position.y) * world_.width() + position.x;
+}
+
+// Scans every organism once per tick instead of once per SENSE: with instruction_budget_per_tick
+// steps per organism, the old per-call scan made a tick cost O(population^2 * budget) instead of
+// O(population). See crowd_counts_ for the resulting (documented) one-tick staleness trade-off.
+void Simulation::rebuild_crowd_counts() {
+    crowd_counts_.assign(static_cast<std::size_t>(world_.width()) * world_.height(), 0);
+    for (const auto& organism : organisms_) {
+        if (organism.energy > 0) {
+            ++crowd_counts_[crowd_index(organism.position)];
+        }
+    }
+}
+
 VMContext Simulation::look_around(const Organism& organism) const {
     // The cells in the order of the SENSE operand c: own cell, then North, East, South, West.
     std::array<std::optional<Position>, SenseLookCount> cells;
@@ -295,19 +322,14 @@ VMContext Simulation::look_around(const Organism& organism) const {
         for (std::size_t i = 0; i < ResourceCount; ++i) {
             context.energy[i][look] = world_.cell(static_cast<ResourceType>(i), *cells[look]).available_energy();
         }
+
+        context.crowd[look] = crowd_counts_[crowd_index(*cells[look])];
     }
 
-    for (const auto& other : organisms_) {
-        if (other.id == organism.id || other.energy == 0) {
-            continue;
-        }
-
-        for (std::size_t look = 0; look < SenseLookCount; ++look) {
-            if (cells[look] && *cells[look] == other.position) {
-                ++context.crowd[look];
-            }
-        }
-    }
+    // The organism itself is alive and is always included in crowd_counts_ at its own (current)
+    // cell -- move() keeps that invariant true even after a move earlier in the same tick -- so it
+    // must be subtracted back out here, it is never part of "other organisms".
+    --context.crowd[0];
 
     return context;
 }
@@ -358,7 +380,11 @@ void Simulation::move(Organism& organism, MoveMode mode) {
     }
 
     organism.energy -= std::min(organism.energy, EnergyCosts::Migration);
+    // Keep the crowd snapshot in sync for this organism's own cell, so later look_around() calls
+    // in this same tick (its own or another organism's) still see an accurate count.
+    --crowd_counts_[crowd_index(organism.position)];
     organism.position = *target;
+    ++crowd_counts_[crowd_index(organism.position)];
 }
 
 void Simulation::steal(Organism& thief, bool is_attack, bool& stole_this_tick) {
@@ -489,6 +515,10 @@ void Simulation::process_replication_requests(const std::vector<std::uint64_t>& 
         if (!born.changes.empty()) {
             ++statistics_.mutated_births;
         }
+        statistics_.max_generation_reached =
+            std::max(statistics_.max_generation_reached, static_cast<std::uint64_t>(born.generation));
+        statistics_.peak_population =
+            std::max(statistics_.peak_population, static_cast<std::uint64_t>(organisms_.size()));
         notify_born(born);
 
         // A parent that spent all its energy dies at once and returns nothing.

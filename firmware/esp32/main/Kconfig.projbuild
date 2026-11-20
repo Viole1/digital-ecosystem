@@ -15,15 +15,16 @@ menu "Digital Ecosystem"
 
     config DIGITAL_ECOSYSTEM_WORLD_WIDTH
         int "World width (cells)"
-        default 24
+        default 32
         range 1 64
         help
-            Matches the desktop viewer's default (24x16). Each cell holds its own light/chemical
+            Matches the core library's own default scenario (32x20, see experiments/scenarios.hpp)
+            and its two real resources (light and chemical). Each cell holds its own light/chemical
             pools, so a larger world uses more memory and costs more per tick.
 
     config DIGITAL_ECOSYSTEM_WORLD_HEIGHT
         int "World height (cells)"
-        default 16
+        default 20
         range 1 64
 
     config DIGITAL_ECOSYSTEM_MAX_POPULATION
@@ -41,6 +42,38 @@ menu "Digital Ecosystem"
         range 1 1000
         help
             How many simulation ticks per second to aim for when not paused.
+
+    config DIGITAL_ECOSYSTEM_LINEAGE_MAX_DEPTH
+        int "Lineage history depth (generations)"
+        default 40
+        range 1 1000000
+        help
+            Every time the family tree is pruned (see PruneIntervalTicks in simulation_task.cpp),
+            each living organism's ancestry is trimmed to at most this many generations deep
+            (itself plus its nearest ancestors); older ancestors are forgotten. This bounds PSRAM
+            growth over very long (days/weeks) runs. The simulation's own cumulative statistics
+            (births, deaths, energy harvested, ...) are unaffected: they already keep full-run
+            totals without depending on individual lineage records.
+
+    config DIGITAL_ECOSYSTEM_PERSIST_SNAPSHOTS
+        bool "Persist snapshots to flash"
+        default y
+        help
+            Periodically saves the running simulation to the "snapshot" flash partition and
+            restores it on boot, so a reboot (power loss, crash, manual reset, OTA) continues
+            the world instead of always starting fresh. Disable to always start from the demo
+            scenario (e.g. during development, to avoid wearing the flash at all).
+
+    config DIGITAL_ECOSYSTEM_SNAPSHOT_INTERVAL_TICKS
+        int "Snapshot save interval (ticks)"
+        default 16384
+        range 1 100000000
+        depends on DIGITAL_ECOSYSTEM_PERSIST_SNAPSHOTS
+        help
+            How often the running simulation is saved to flash, counted in simulation ticks (not
+            wall-clock time, since the device may run slower than its target rate under load). At
+            the default 32 ticks/s this is roughly 8-9 minutes. See snapshot_store.hpp for the
+            flash-wear tradeoffs behind this choice.
 
     config DIGITAL_ECOSYSTEM_HEAP_WARNING_KB
         int "Internal heap warning threshold (KB)"
@@ -73,5 +106,26 @@ menu "Digital Ecosystem"
         default 500
         help
             How often connected WebSocket clients receive a fresh state snapshot.
+
+    config DIGITAL_ECOSYSTEM_HISTORY_INTERVAL_S
+        int "On-device metrics history: sample interval (seconds)"
+        default 60
+        range 1 3600
+        help
+            How often a HistorySample (heap/PSRAM/population/lineage/temperature) is appended to
+            the on-device ring buffer (see history_buffer.hpp), independent of the frontend being
+            open -- so /api/history still has data after a browser tab was closed and reopened.
+
+    config DIGITAL_ECOSYSTEM_HISTORY_CAPACITY
+        int "On-device metrics history: ring buffer capacity (samples)"
+        default 1440
+        range 10 100000
+        help
+            How many HistorySamples the ring buffer holds before it starts overwriting the oldest
+            ones. At the default 60s interval, 1440 samples covers 24 hours. Each sample is a few
+            dozen bytes (see HistorySample), and the whole buffer is allocated from PSRAM (like
+            everything else in this firmware, see psram_new.cpp), so even the default 24h/60s
+            combination (about 45 KB) is a rounding error against the board's 8 MB of PSRAM --
+            raise this freely for a longer on-device window if PSRAM headroom allows.
 
 endmenu

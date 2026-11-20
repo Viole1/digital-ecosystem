@@ -1,6 +1,9 @@
 import { useState } from "react";
 import { normalizeBase } from "./api";
 import { Controls } from "./Controls";
+import { EpochPanel } from "./EpochPanel";
+import { EvolutionPanel } from "./EvolutionPanel";
+import { HistoryCharts } from "./HistoryCharts";
 import { useLiveState, type Transport } from "./hooks";
 import { MetricsPanel } from "./MetricsPanel";
 import { OrganismInspector } from "./OrganismInspector";
@@ -61,6 +64,8 @@ export function App() {
               <dl className="kv inline">
                 <dt>Такт</dt>
                 <dd>{state.tick}</dd>
+                <dt>Эпоха</dt>
+                <dd>{state.epoch}</dd>
                 <dt>Популяция</dt>
                 <dd>
                   {state.population} / {state.max_population}
@@ -80,6 +85,8 @@ export function App() {
                 <WorldCanvas state={state} selectedId={selectedId} onSelect={setSelectedId} />
               </div>
             </section>
+            <EpochPanel state={state} />
+            <EvolutionPanel state={state} />
             <section className="panel">
               <h2>Популяция во времени</h2>
               <PopulationChart history={history} maxPopulation={state.max_population} />
@@ -88,7 +95,8 @@ export function App() {
 
           <div className="col">
             <Controls base={base} state={state} />
-            <MetricsPanel base={base} />
+            <MetricsPanel base={base} state={state} />
+            <HistoryCharts base={base} />
             <OrganismInspector base={base} organismId={selectedId} />
           </div>
 

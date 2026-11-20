@@ -1,22 +1,25 @@
 #pragma once
 
 #include "control_queue.hpp"
+#include "history_buffer.hpp"
 #include "resource_monitor.hpp"
 #include "shared_state.hpp"
 
-// Everything the web server needs. It only ever reads `shared` (through the mutex) and writes to
-// `control_queue`; it never reaches into the Simulation other than through those two channels, so
-// the simulation stays fully unaware that a web server exists. Runs on its own core from the
-// simulation task, see app_main.cpp.
+// Everything the web server needs. It only ever reads `shared`/`history` (through their mutexes)
+// and writes to `control_queue`; it never reaches into the Simulation other than through those
+// channels, so the simulation stays fully unaware that a web server exists. Runs on its own core
+// from the simulation task, see app_main.cpp.
 struct WebServerDeps {
     SharedState* shared;
     ResourceMonitor* monitor;
+    HistoryBuffer* history;
     QueueHandle_t control_queue;
 };
 
 // Routes (all relative to the device's IP):
 //   GET  /api/state            -- population/tick/paused/organisms (see shared_state.hpp)
 //   GET  /api/metrics          -- ESP32 resource usage (see resource_monitor.hpp)
+//   GET  /api/history          -- long-term memory/population trend (see history_buffer.hpp)
 //   GET  /api/organism?id=NN   -- full genome disassembly + mutation history (text/plain)
 //   POST /api/control          -- {"action":"pause"|"resume"|"step"|"speed","value":N}
 //   GET  /ws                   -- WebSocket; the client receives the same JSON as /api/state

@@ -57,14 +57,23 @@ std::vector<const LineageRecord*> LineageTracker::ancestry(std::uint64_t organis
     return chain;
 }
 
-void LineageTracker::retain_ancestry_of(const std::vector<std::uint64_t>& living_ids) {
+void LineageTracker::retain_ancestry_of(const std::vector<std::uint64_t>& living_ids, std::size_t max_depth) {
     std::vector<bool> keep(records_.size(), false);
+    const bool unlimited = max_depth == UnlimitedDepth;
 
     for (const auto id : living_ids) {
-        // Stops at the first already-kept record: everything above it was marked by an earlier walk.
-        for (auto index = index_of(id); index < records_.size() && !keep[index];
-             index = index_of(records_[index].parent_id)) {
+        std::size_t depth = 0;
+        for (auto index = index_of(id); index < records_.size(); index = index_of(records_[index].parent_id)) {
+            // With no depth limit, stop at the first already-kept record: everything above it was
+            // marked by an earlier walk that went all the way to the root, so this one would too.
+            if (keep[index] && unlimited) {
+                break;
+            }
+
             keep[index] = true;
+            if (++depth >= max_depth) {
+                break;
+            }
         }
     }
 

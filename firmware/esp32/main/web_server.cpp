@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -36,22 +37,67 @@ WebServerDeps g_deps{};
 // a hand-rolled scan avoids pulling a JSON library (and its managed-component download) in for
 // about a dozen fields.
 
+// energy_harvested is indexed by ResourceType (Light = 0, Chemical = 1), same order as
+// light_fraction/chemical_fraction in build_state_json. Shared by the live, still-growing
+// statistics (PublicState::statistics) and the frozen statistics of an epoch that just ended
+// (EpochSummary::statistics) -- both are the same SimulationStatistics shape.
+std::string build_statistics_json(const SimulationStatistics& s) {
+    char buf[512];
+    std::snprintf(buf, sizeof(buf),
+        "{\"births\":%llu,\"mutated_births\":%llu,\"deaths_by_no_energy\":%llu,"
+        "\"deaths_by_age\":%llu,\"vm_errors\":%llu,\"kills\":%llu,\"energy_stolen\":%llu,"
+        "\"max_generation_reached\":%llu,\"peak_population\":%llu,\"energy_harvested\":[%llu,%llu],"
+        "\"dead_lifespan_sum\":%llu,\"dead_offspring_sum\":%llu}",
+        static_cast<unsigned long long>(s.births),
+        static_cast<unsigned long long>(s.mutated_births),
+        static_cast<unsigned long long>(s.deaths_by_no_energy),
+        static_cast<unsigned long long>(s.deaths_by_age),
+        static_cast<unsigned long long>(s.vm_errors),
+        static_cast<unsigned long long>(s.kills),
+        static_cast<unsigned long long>(s.energy_stolen),
+        static_cast<unsigned long long>(s.max_generation_reached),
+        static_cast<unsigned long long>(s.peak_population),
+        static_cast<unsigned long long>(s.energy_harvested[0]),
+        static_cast<unsigned long long>(s.energy_harvested[1]),
+        static_cast<unsigned long long>(s.dead_lifespan_sum),
+        static_cast<unsigned long long>(s.dead_offspring_sum));
+    return buf;
+}
+
+std::string build_epoch_json(const EpochSummary& epoch) {
+    return "{\"ticks\":" + std::to_string(epoch.ticks) + ",\"statistics\":"
+        + build_statistics_json(epoch.statistics) + "}";
+}
+
 std::string build_state_json(const PublicState& state) {
     std::string json;
-    json.reserve(96 + state.organism_count * 96);
-    char buf[384];
+    json.reserve(768 + state.organism_count * 96);
+    char buf[640];
 
     std::snprintf(buf, sizeof(buf),
         "{\"tick\":%llu,\"population\":%u,\"max_population\":%u,\"paused\":%s,\"auto_paused\":%s,"
         "\"ticks_per_second\":%d,\"light_fraction\":%.4f,\"chemical_fraction\":%.4f,"
-        "\"lineage_records\":%u,\"world_width\":%d,\"world_height\":%d,\"organisms\":[",
+        "\"lineage_records\":%u,\"world_width\":%d,\"world_height\":%d,"
+        "\"achieved_ticks_per_second\":%.2f,\"average_tick_time_us\":%.1f,"
+        "\"simulation_load_percent\":%.1f,\"births_per_minute\":%.2f,\"deaths_per_minute\":%.2f,"
+        "\"average_generation\":%.2f,\"average_energy\":%.1f,\"genetic_diversity_percent\":%.1f,"
+        "\"statistics\":",
         static_cast<unsigned long long>(state.tick), static_cast<unsigned>(state.population),
         static_cast<unsigned>(state.max_population),
         state.paused ? "true" : "false", state.auto_paused ? "true" : "false",
         state.ticks_per_second, state.light_fraction, state.chemical_fraction,
         static_cast<unsigned>(state.lineage_records),
-        CONFIG_DIGITAL_ECOSYSTEM_WORLD_WIDTH, CONFIG_DIGITAL_ECOSYSTEM_WORLD_HEIGHT);
+        CONFIG_DIGITAL_ECOSYSTEM_WORLD_WIDTH, CONFIG_DIGITAL_ECOSYSTEM_WORLD_HEIGHT,
+        state.achieved_ticks_per_second, state.average_tick_time_us, state.simulation_load_percent,
+        state.births_per_minute, state.deaths_per_minute,
+        state.average_generation, state.average_energy, state.genetic_diversity_percent);
     json += buf;
+    json += build_statistics_json(state.statistics);
+
+    std::snprintf(buf, sizeof(buf), ",\"epoch\":%u,\"last_epoch\":", static_cast<unsigned>(state.epoch));
+    json += buf;
+    json += state.has_last_epoch ? build_epoch_json(state.last_epoch) : "null";
+    json += ",\"organisms\":[";
 
     for (std::size_t i = 0; i < state.organism_count; ++i) {
         const auto& organism = state.organisms[i];
@@ -70,22 +116,66 @@ std::string build_state_json(const PublicState& state) {
     return json;
 }
 
+// JSON has no NaN literal, so an unreadable sensor (see resource_monitor.cpp) is reported as
+// null rather than a string the frontend would have to special-case.
+std::string format_temperature(float celsius) {
+    if (std::isnan(celsius)) {
+        return "null";
+    }
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%.1f", celsius);
+    return buf;
+}
+
 std::string build_metrics_json(const ResourceMetrics& metrics) {
-    char buf[448];
+    char buf[512];
     std::snprintf(buf, sizeof(buf),
         "{\"uptime_ms\":%lld,\"free_heap_internal\":%u,\"min_free_heap_internal\":%u,"
         "\"largest_free_block_internal\":%u,"
         "\"free_heap_psram\":%u,\"min_free_heap_psram\":%u,\"task_count\":%u,"
         "\"simulation_task_stack_headroom\":%u,\"wifi_connected\":%s,\"wifi_rssi\":%d,"
-        "\"heap_guard_engaged\":%s}",
+        "\"heap_guard_engaged\":%s,\"chip_temperature_c\":%s}",
         static_cast<long long>(metrics.uptime_us / 1000),
         static_cast<unsigned>(metrics.free_heap_internal), static_cast<unsigned>(metrics.min_free_heap_internal),
         static_cast<unsigned>(metrics.largest_free_block_internal),
         static_cast<unsigned>(metrics.free_heap_psram), static_cast<unsigned>(metrics.min_free_heap_psram),
         static_cast<unsigned>(metrics.task_count), static_cast<unsigned>(metrics.simulation_task_stack_headroom),
         metrics.wifi_connected ? "true" : "false", metrics.wifi_rssi,
-        metrics.heap_guard_engaged ? "true" : "false");
+        metrics.heap_guard_engaged ? "true" : "false",
+        format_temperature(metrics.chip_temperature_c).c_str());
     return buf;
+}
+
+// Chronological samples from the on-device ring buffer (see history_buffer.hpp) -- the long-term
+// trend survives a closed browser tab, unlike a frontend-only history. Built fresh on every
+// request rather than cached, since it is only fetched occasionally, not on every broadcast.
+std::string build_history_json(HistoryBuffer& history) {
+    const auto samples = history_buffer_copy_all(history);
+    std::string json;
+    json.reserve(64 + samples.size() * 160);
+
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), "{\"interval_s\":%d,\"capacity\":%u,\"samples\":[",
+        CONFIG_DIGITAL_ECOSYSTEM_HISTORY_INTERVAL_S, static_cast<unsigned>(history.capacity));
+    json += buf;
+
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        const auto& sample = samples[i];
+        std::snprintf(buf, sizeof(buf),
+            "%s{\"uptime_s\":%u,\"free_heap_internal\":%u,\"min_free_heap_internal\":%u,"
+            "\"largest_free_block_internal\":%u,\"free_heap_psram\":%u,\"population\":%u,"
+            "\"lineage_records\":%u,\"chip_temperature_c\":%s}",
+            i == 0 ? "" : ",",
+            static_cast<unsigned>(sample.uptime_s), static_cast<unsigned>(sample.free_heap_internal),
+            static_cast<unsigned>(sample.min_free_heap_internal),
+            static_cast<unsigned>(sample.largest_free_block_internal),
+            static_cast<unsigned>(sample.free_heap_psram), static_cast<unsigned>(sample.population),
+            static_cast<unsigned>(sample.lineage_records),
+            format_temperature(sample.chip_temperature_c).c_str());
+        json += buf;
+    }
+    json += "]}";
+    return json;
 }
 
 // Finds `"key"` followed by `:` then a quoted string value. Returns false if the key is missing or
@@ -191,6 +281,14 @@ esp_err_t state_get_handler(httpd_req_t* req) {
 esp_err_t metrics_get_handler(httpd_req_t* req) {
     auto* deps = static_cast<WebServerDeps*>(req->user_ctx);
     const auto json = build_metrics_json(resource_monitor_copy(*deps->monitor));
+    add_cors_headers(req);
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, json.c_str());
+}
+
+esp_err_t history_get_handler(httpd_req_t* req) {
+    auto* deps = static_cast<WebServerDeps*>(req->user_ctx);
+    const auto json = build_history_json(*deps->history);
     add_cors_headers(req);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, json.c_str());
@@ -327,6 +425,7 @@ bool web_server_start(const WebServerDeps& deps) {
 
     const httpd_uri_t state_uri = { .uri = "/api/state", .method = HTTP_GET, .handler = state_get_handler, .user_ctx = &g_deps };
     const httpd_uri_t metrics_uri = { .uri = "/api/metrics", .method = HTTP_GET, .handler = metrics_get_handler, .user_ctx = &g_deps };
+    const httpd_uri_t history_uri = { .uri = "/api/history", .method = HTTP_GET, .handler = history_get_handler, .user_ctx = &g_deps };
     const httpd_uri_t organism_uri = { .uri = "/api/organism", .method = HTTP_GET, .handler = organism_get_handler, .user_ctx = &g_deps };
     const httpd_uri_t control_uri = { .uri = "/api/control", .method = HTTP_POST, .handler = control_post_handler, .user_ctx = &g_deps };
     const httpd_uri_t preflight_uri = { .uri = "/api/*", .method = HTTP_OPTIONS, .handler = cors_preflight_handler, .user_ctx = &g_deps };
@@ -334,6 +433,7 @@ bool web_server_start(const WebServerDeps& deps) {
 
     httpd_register_uri_handler(g_server, &state_uri);
     httpd_register_uri_handler(g_server, &metrics_uri);
+    httpd_register_uri_handler(g_server, &history_uri);
     httpd_register_uri_handler(g_server, &organism_uri);
     httpd_register_uri_handler(g_server, &control_uri);
     httpd_register_uri_handler(g_server, &preflight_uri);

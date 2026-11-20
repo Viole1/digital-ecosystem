@@ -3,7 +3,9 @@
 #include "analytics/lineage_color.hpp"
 #include "analytics/lineage_tracker.hpp"
 #include "experiments/scenarios.hpp"
+#include "persistence/snapshot.hpp"
 #include "simulation/simulation.hpp"
+#include "snapshot_store.hpp"
 
 #include "esp_log.h"
 #include "esp_task_wdt.h"
@@ -14,6 +16,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <exception>
+#include <memory>
+#include <optional>
+#include <sstream>
 #include <vector>
 
 namespace {
@@ -28,8 +33,9 @@ constexpr float MaxTicksPerIteration = 64.0f;
 constexpr std::int64_t MaxLockHoldUs = 20'000;
 
 // Lineage records and cached colors are otherwise kept for every organism ever born (about 17
-// births/s at the default settings). Pruning them to the living population's family tree every
-// this many ticks keeps memory bounded; between prunes at most a few hundred births accumulate.
+// births/s at the default settings). Pruning them to the living population's family tree -- and,
+// beyond that, to CONFIG_DIGITAL_ECOSYSTEM_LINEAGE_MAX_DEPTH generations -- every this many ticks
+// keeps memory bounded; between prunes at most a few hundred births accumulate.
 constexpr std::uint64_t PruneIntervalTicks = 256;
 
 void prune_history(const Simulation& simulation, LineageTracker& lineage, LineageColorTracker& colors) {
@@ -38,7 +44,7 @@ void prune_history(const Simulation& simulation, LineageTracker& lineage, Lineag
     for (const auto& organism : simulation.organisms()) {
         living.push_back(organism.id);
     }
-    lineage.retain_ancestry_of(living);
+    lineage.retain_ancestry_of(living, CONFIG_DIGITAL_ECOSYSTEM_LINEAGE_MAX_DEPTH);
     colors.retain_only(living);
 }
 
@@ -48,6 +54,67 @@ double energy_fraction(const World& world, ResourceType type) {
     return capacity > 0.0 ? static_cast<double>(world.total_energy(type)) / capacity : 0.0;
 }
 
+// Cheap proxy for "how different are the genomes in the population": hashing each genome's raw
+// bytes and counting distinct hashes is O(n log n), unlike actually diffing every pair of genomes
+// (O(n^2), far too slow to afford every published iteration on an ESP32).
+std::uint64_t fnv1a_hash(const std::vector<std::uint8_t>& bytes) {
+    std::uint64_t hash = 14695981039346656037ull;
+    for (auto byte : bytes) {
+        hash ^= byte;
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
+// Metrics that need a multi-second timing window to mean anything (see RateWindowUs in
+// simulation_task() below); publish_state() just copies the latest completed window's values in.
+struct RateMetrics {
+    double achieved_ticks_per_second{};
+    double average_tick_time_us{};
+    double simulation_load_percent{};
+    double births_per_minute{};
+    double deaths_per_minute{};
+};
+
+// average_generation/average_energy/genetic_diversity_percent, computed over the *whole*
+// population (not just the MaxSnapshotOrganisms kept for the world view). Deliberately computed
+// on its own throttle (see EvolutionIntervalUs in simulation_task() below) rather than inside
+// publish_state() itself: publish_state runs on every loop iteration -- up to ~1000 times/second
+// while the simulation is catching up -- and re-sorting genome hashes that often measurably ate
+// into the achieved tick rate for no benefit, since these are slow-moving averages anyway.
+struct EvolutionMetrics {
+    double average_generation{};
+    double average_energy{};
+    double genetic_diversity_percent{};
+};
+
+EvolutionMetrics compute_evolution_metrics(const Simulation& simulation) {
+    EvolutionMetrics metrics{};
+    const auto& organisms = simulation.organisms();
+    if (organisms.empty()) {
+        return metrics;
+    }
+
+    std::uint64_t generation_sum = 0;
+    std::uint64_t energy_sum = 0;
+    std::vector<std::uint64_t> genome_hashes;
+    genome_hashes.reserve(organisms.size());
+    for (const auto& organism : organisms) {
+        generation_sum += organism.generation;
+        energy_sum += organism.energy;
+        genome_hashes.push_back(fnv1a_hash(organism.genome.instructions));
+    }
+    const auto count = static_cast<double>(organisms.size());
+    metrics.average_generation = static_cast<double>(generation_sum) / count;
+    metrics.average_energy = static_cast<double>(energy_sum) / count;
+
+    std::sort(genome_hashes.begin(), genome_hashes.end());
+    const auto unique_end = std::unique(genome_hashes.begin(), genome_hashes.end());
+    const auto unique_count = static_cast<double>(std::distance(genome_hashes.begin(), unique_end));
+    metrics.genetic_diversity_percent = 100.0 * unique_count / count;
+    return metrics;
+}
+
 void publish_state(
     PublicState& state,
     const Simulation& simulation,
@@ -55,7 +122,12 @@ void publish_state(
     const LineageTracker& lineage,
     bool paused,
     bool auto_paused,
-    int ticks_per_second
+    int ticks_per_second,
+    const RateMetrics& rates,
+    const EvolutionMetrics& evolution,
+    std::uint32_t epoch,
+    bool has_last_epoch,
+    const EpochSummary& last_epoch
 ) {
     state.tick = simulation.current_tick();
     state.population = static_cast<std::uint32_t>(simulation.organisms().size());
@@ -66,6 +138,20 @@ void publish_state(
     state.light_fraction = energy_fraction(simulation.world(), ResourceType::Light);
     state.chemical_fraction = energy_fraction(simulation.world(), ResourceType::Chemical);
     state.lineage_records = static_cast<std::uint32_t>(lineage.records().size());
+    state.epoch = epoch;
+    state.has_last_epoch = has_last_epoch;
+    state.last_epoch = last_epoch;
+
+    state.achieved_ticks_per_second = rates.achieved_ticks_per_second;
+    state.average_tick_time_us = rates.average_tick_time_us;
+    state.simulation_load_percent = rates.simulation_load_percent;
+    state.births_per_minute = rates.births_per_minute;
+    state.deaths_per_minute = rates.deaths_per_minute;
+    state.statistics = simulation.statistics();
+
+    state.average_generation = evolution.average_generation;
+    state.average_energy = evolution.average_energy;
+    state.genetic_diversity_percent = evolution.genetic_diversity_percent;
 
     const auto& organisms = simulation.organisms();
     state.organism_count = std::min(organisms.size(), MaxSnapshotOrganisms);
@@ -84,28 +170,65 @@ void publish_state(
     }
 }
 
+
+Snapshot make_demo() {
+    return make_demo_snapshot(
+        CONFIG_DIGITAL_ECOSYSTEM_WORLD_WIDTH,
+        CONFIG_DIGITAL_ECOSYSTEM_WORLD_HEIGHT,
+        CONFIG_DIGITAL_ECOSYSTEM_MAX_POPULATION
+    );
+}
+
+// Resuming from flash is what makes a reboot (power loss, crash, manual reset, OTA) recoverable
+// instead of always starting the world over -- see docs/esp32-autonomy.md, section 5. Falls back
+// to a fresh demo scenario, exactly as on a first-ever boot, if persistence is disabled, no slot
+// holds a valid save, or the saved text turns out to be unreadable (defensive: a corrupted save
+// must never be fatal).
+Snapshot load_initial_snapshot(const SnapshotStore& store) {
+#if CONFIG_DIGITAL_ECOSYSTEM_PERSIST_SNAPSHOTS
+    if (const auto& text = store.load()) {
+        try {
+            std::istringstream in(*text);
+            auto snapshot = read_snapshot(in);
+            ESP_LOGI(Tag, "resuming saved simulation at tick %llu",
+                     static_cast<unsigned long long>(snapshot.simulation.current_tick));
+            return snapshot;
+        } catch (const std::exception& error) {
+            ESP_LOGW(Tag, "saved snapshot was unreadable (%s); starting a fresh world", error.what());
+        }
+    }
+#else
+    (void)store;
+#endif
+    return make_demo();
+}
+
 } // namespace
 
 void simulation_task(void* arg) {
     auto* args = static_cast<SimulationTaskArgs*>(arg);
     SharedState& shared = *args->shared;
 
-    auto demo = make_demo_snapshot(
-        CONFIG_DIGITAL_ECOSYSTEM_WORLD_WIDTH,
-        CONFIG_DIGITAL_ECOSYSTEM_WORLD_HEIGHT,
-        CONFIG_DIGITAL_ECOSYSTEM_MAX_POPULATION
-    );
-    Simulation simulation(std::move(demo.simulation));
-    LineageColorTracker colors(demo.lineage);    // read before the records are moved below
-    LineageTracker lineage(std::move(demo.lineage));
-    simulation.add_observer(lineage);
-    simulation.add_observer(colors);
+    // Best-effort regardless of CONFIG_DIGITAL_ECOSYSTEM_PERSIST_SNAPSHOTS: constructing it just
+    // finds the partition (or logs and does nothing); the Kconfig option only gates whether it is
+    // ever asked to load() or save() below.
+    SnapshotStore store;
+    auto demo = load_initial_snapshot(store);
+
+    // Owned via unique_ptr (rather than stack locals) so a whole new simulation/lineage/colors can
+    // replace the current ones wholesale on reseed, without the task function itself growing a
+    // second copy of its setup code -- see the extinction handling below.
+    auto simulation = std::make_unique<Simulation>(std::move(demo.simulation));
+    auto colors = std::make_unique<LineageColorTracker>(demo.lineage);    // read before the move below
+    auto lineage = std::make_unique<LineageTracker>(std::move(demo.lineage));
+    simulation->add_observer(*lineage);
+    simulation->add_observer(*colors);
 
     {
         SharedStateLock lock(shared);
-        shared.simulation = &simulation;
-        shared.lineage = &lineage;
-        shared.colors = &colors;
+        shared.simulation = simulation.get();
+        shared.lineage = lineage.get();
+        shared.colors = colors.get();
         shared.ready = true;
     }
 
@@ -120,8 +243,44 @@ void simulation_task(void* arg) {
     int ticks_per_second = CONFIG_DIGITAL_ECOSYSTEM_TICK_RATE_HZ;
     int forced_steps = 0;
     float tick_budget = 0.0f;
-    std::uint64_t last_prune_tick = simulation.current_tick();
+    std::uint64_t last_prune_tick = simulation->current_tick();
+    std::uint64_t last_save_tick = simulation->current_tick();
     std::int64_t last_wake_us = esp_timer_get_time();
+
+    // achieved_ticks_per_second/average_tick_time_us/simulation_load_percent and the
+    // births/deaths-per-minute rates are all resampled over this rolling window rather than every
+    // iteration (iterations can be sub-millisecond, far too noisy to show directly) and held
+    // steady in the published state in between; see their use below and RateMetrics above.
+    constexpr std::int64_t RateWindowUs = 15'000'000;
+    std::int64_t rate_window_start_us = esp_timer_get_time();
+    std::uint64_t rate_window_ticks = 0;
+    std::int64_t rate_window_tick_time_us = 0;
+    std::uint64_t rate_window_births_start = simulation->statistics().births;
+    std::uint64_t rate_window_deaths_start =
+        simulation->statistics().deaths_by_no_energy + simulation->statistics().deaths_by_age;
+    RateMetrics rate_metrics{};
+
+    // History samples are appended on a wall-clock cadence, independent of tick progress, so the
+    // on-device trend keeps a steady cadence even while the simulation speeds up, slows down, or
+    // is paused for a while.
+    std::int64_t last_history_sample_us = rate_window_start_us;
+    constexpr std::int64_t HistoryIntervalUs =
+        static_cast<std::int64_t>(CONFIG_DIGITAL_ECOSYSTEM_HISTORY_INTERVAL_S) * 1'000'000;
+
+    // average_generation/average_energy/genetic_diversity_percent change slowly and are too
+    // expensive to recompute on every loop iteration (that loop can run up to ~1000 times/second
+    // while catching up); once a second is already far more often than the numbers can visibly
+    // change.
+    constexpr std::int64_t EvolutionIntervalUs = 1'000'000;
+    std::int64_t last_evolution_sample_us = rate_window_start_us;
+    EvolutionMetrics evolution_metrics = compute_evolution_metrics(*simulation);
+
+    // Epoch = one run of the simulation from a fresh/restored world to extinction. Incremented
+    // every time the population hits zero and the world is reseeded (see below); last_epoch then
+    // describes the epoch that just ended, for an end-of-run summary on the frontend.
+    std::uint32_t epoch = 0;
+    bool has_last_epoch = false;
+    EpochSummary last_epoch{};
 
     ESP_LOGI(Tag, "simulation started: %dx%d world, population cap %d, %d ticks/s",
              CONFIG_DIGITAL_ECOSYSTEM_WORLD_WIDTH, CONFIG_DIGITAL_ECOSYSTEM_WORLD_HEIGHT,
@@ -160,6 +319,10 @@ void simulation_task(void* arg) {
         }
 
         bool behind = false;
+        // Built under the lock below (a cheap, plain-data copy) but only serialized and written to
+        // flash after it is released, since that is the slow part (see its use further down).
+        std::optional<Snapshot> pending_save;
+
         {
             // Holds the mutex for the whole tick batch, not just the snapshot copy: anyone
             // reading `simulation`/`lineage`/`colors` directly (the organism detail endpoint)
@@ -170,14 +333,17 @@ void simulation_task(void* arg) {
             const std::int64_t lock_start_us = esp_timer_get_time();
             const auto out_of_time = [&] { return esp_timer_get_time() - lock_start_us >= MaxLockHoldUs; };
 
+            std::uint64_t ticks_executed = 0;
             try {
                 while (forced_steps > 0 && !out_of_time()) {
-                    simulation.tick();
+                    simulation->tick();
                     --forced_steps;
+                    ++ticks_executed;
                 }
                 while (tick_budget >= 1.0f && !out_of_time()) {
-                    simulation.tick();
+                    simulation->tick();
                     tick_budget -= 1.0f;
+                    ++ticks_executed;
                 }
             } catch (const std::exception& error) {
                 // A tick should never throw in normal operation; if one does (e.g. an invariant
@@ -189,14 +355,129 @@ void simulation_task(void* arg) {
                 forced_steps = 0;
                 tick_budget = 0.0f;
             }
+            rate_window_ticks += ticks_executed;
+            rate_window_tick_time_us += esp_timer_get_time() - lock_start_us;
             behind = forced_steps > 0 || tick_budget >= 1.0f;
 
-            if (simulation.current_tick() - last_prune_tick >= PruneIntervalTicks) {
-                prune_history(simulation, lineage, colors);
-                last_prune_tick = simulation.current_tick();
+            if (simulation->current_tick() - last_prune_tick >= PruneIntervalTicks) {
+                prune_history(*simulation, *lineage, *colors);
+                last_prune_tick = simulation->current_tick();
             }
 
-            publish_state(shared.state, simulation, colors, lineage, paused, auto_paused, ticks_per_second);
+            if (simulation->organisms().empty()) {
+                // Self-healing: left alone, an empty world would just tick forever doing nothing
+                // (see docs/esp32-autonomy.md, section 3.4). Record a summary of the epoch that
+                // just ended, then reseed a fresh demo scenario so the simulation keeps going
+                // unattended, which is the whole point of a 24/7 board.
+                last_epoch = EpochSummary{ .ticks = simulation->current_tick(), .statistics = simulation->statistics() };
+                has_last_epoch = true;
+                ++epoch;
+
+                auto fresh = make_demo();
+                simulation = std::make_unique<Simulation>(std::move(fresh.simulation));
+                colors = std::make_unique<LineageColorTracker>(fresh.lineage);
+                lineage = std::make_unique<LineageTracker>(std::move(fresh.lineage));
+                simulation->add_observer(*lineage);
+                simulation->add_observer(*colors);
+
+                shared.simulation = simulation.get();
+                shared.lineage = lineage.get();
+                shared.colors = colors.get();
+
+                last_prune_tick = simulation->current_tick();
+                last_save_tick = simulation->current_tick();
+
+                // The new epoch hasn't ticked yet, so neither the old window's numbers nor a
+                // partial delta across the epoch boundary would mean anything; show zero until
+                // the first full window of the new epoch completes.
+                rate_window_start_us = esp_timer_get_time();
+                rate_window_ticks = 0;
+                rate_window_tick_time_us = 0;
+                rate_window_births_start = 0;
+                rate_window_deaths_start = 0;
+                rate_metrics = RateMetrics{};
+                last_evolution_sample_us = rate_window_start_us;
+                evolution_metrics = EvolutionMetrics{};
+
+                ESP_LOGI(Tag, "epoch %u ended at tick %llu (%llu births, peak population %llu); reseeded",
+                         static_cast<unsigned>(epoch),
+                         static_cast<unsigned long long>(last_epoch.ticks),
+                         static_cast<unsigned long long>(last_epoch.statistics.births),
+                         static_cast<unsigned long long>(last_epoch.statistics.peak_population));
+#if CONFIG_DIGITAL_ECOSYSTEM_PERSIST_SNAPSHOTS
+            } else if (simulation->current_tick() - last_save_tick >= CONFIG_DIGITAL_ECOSYSTEM_SNAPSHOT_INTERVAL_TICKS) {
+                pending_save = make_snapshot(*simulation, *lineage);
+                last_save_tick = simulation->current_tick();
+#endif
+            }
+
+            const std::int64_t rate_now_us = esp_timer_get_time();
+            if (rate_now_us - rate_window_start_us >= RateWindowUs) {
+                const double window_seconds =
+                    static_cast<double>(rate_now_us - rate_window_start_us) / 1'000'000.0;
+                rate_metrics.achieved_ticks_per_second =
+                    static_cast<double>(rate_window_ticks) / window_seconds;
+                rate_metrics.average_tick_time_us = rate_window_ticks > 0
+                    ? static_cast<double>(rate_window_tick_time_us) / static_cast<double>(rate_window_ticks)
+                    : 0.0;
+                rate_metrics.simulation_load_percent = std::min(
+                    100.0, (static_cast<double>(rate_window_tick_time_us) / 1'000'000.0) / window_seconds * 100.0);
+
+                const auto& live_stats = simulation->statistics();
+                const std::uint64_t births_now = live_stats.births;
+                const std::uint64_t deaths_now = live_stats.deaths_by_no_energy + live_stats.deaths_by_age;
+                rate_metrics.births_per_minute =
+                    static_cast<double>(births_now - rate_window_births_start) / window_seconds * 60.0;
+                rate_metrics.deaths_per_minute =
+                    static_cast<double>(deaths_now - rate_window_deaths_start) / window_seconds * 60.0;
+
+                rate_window_start_us = rate_now_us;
+                rate_window_ticks = 0;
+                rate_window_tick_time_us = 0;
+                rate_window_births_start = births_now;
+                rate_window_deaths_start = deaths_now;
+            }
+
+            if (rate_now_us - last_evolution_sample_us >= EvolutionIntervalUs) {
+                evolution_metrics = compute_evolution_metrics(*simulation);
+                last_evolution_sample_us = rate_now_us;
+            }
+
+            publish_state(shared.state, *simulation, *colors, *lineage, paused, auto_paused, ticks_per_second,
+                          rate_metrics, evolution_metrics, epoch, has_last_epoch, last_epoch);
+        }
+
+#if CONFIG_DIGITAL_ECOSYSTEM_PERSIST_SNAPSHOTS
+        // Serializing to text and erasing/writing flash can take tens of milliseconds; doing it
+        // here, after the lock above is released, keeps that off the simulation's and the web
+        // server's critical path. Best-effort: a failed save is logged by the store and simply
+        // tried again at the next interval.
+        if (pending_save) {
+            std::ostringstream out;
+            write_snapshot(out, *pending_save);
+            store.save(out.str());
+        }
+#endif
+
+        // Appended on its own wall-clock cadence (see HistoryIntervalUs above), independent of
+        // whether this iteration ticked at all; reads `simulation`/`lineage` directly rather than
+        // through `shared` since this task is their only writer (see SimulationTaskArgs).
+        if (args->history != nullptr && args->monitor != nullptr) {
+            const std::int64_t history_now_us = esp_timer_get_time();
+            if (history_now_us - last_history_sample_us >= HistoryIntervalUs) {
+                const auto metrics = resource_monitor_copy(*args->monitor);
+                HistorySample sample{};
+                sample.uptime_s = static_cast<std::uint32_t>(metrics.uptime_us / 1'000'000);
+                sample.free_heap_internal = static_cast<std::uint32_t>(metrics.free_heap_internal);
+                sample.min_free_heap_internal = static_cast<std::uint32_t>(metrics.min_free_heap_internal);
+                sample.largest_free_block_internal = static_cast<std::uint32_t>(metrics.largest_free_block_internal);
+                sample.free_heap_psram = static_cast<std::uint32_t>(metrics.free_heap_psram);
+                sample.population = static_cast<std::uint32_t>(simulation->organisms().size());
+                sample.lineage_records = static_cast<std::uint32_t>(lineage->records().size());
+                sample.chip_temperature_c = metrics.chip_temperature_c;
+                history_buffer_push(*args->history, sample);
+                last_history_sample_us = history_now_us;
+            }
         }
 
         // A short sleep (instead of none) is what actually lets a waiting reader take the mutex.

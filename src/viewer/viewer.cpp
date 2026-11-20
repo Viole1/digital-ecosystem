@@ -30,9 +30,9 @@ namespace {
 constexpr unsigned WindowWidth = 1390;
 constexpr unsigned WindowHeight = 700;
 
-constexpr std::uint16_t GridWidth = 24;
-constexpr std::uint16_t GridHeight = 16;
-constexpr float CellSize = 24.0f;
+constexpr std::uint16_t GridWidth = 32;
+constexpr std::uint16_t GridHeight = 20;
+constexpr float CellSize = 18.0f;    // smaller than before so the larger grid still fits next to the panels
 constexpr sf::Vector2f GridOrigin{ 20.0f, 158.0f };
 constexpr float PanelX = 640.0f;
 constexpr float PanelWidth = 260.0f;

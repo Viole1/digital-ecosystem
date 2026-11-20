@@ -2,19 +2,24 @@ idf_component_register(
     SRCS
         "app_main.cpp"
         "control_queue.cpp"
+        "history_buffer.cpp"
         "psram_new.cpp"
         "resource_monitor.cpp"
         "shared_state.cpp"
         "simulation_task.cpp"
+        "snapshot_store.cpp"
         "web_server.cpp"
         "wifi_manager.cpp"
     INCLUDE_DIRS "."
     REQUIRES digital_ecosystem_core
     PRIV_REQUIRES
+        esp_driver_tsens
         esp_event
         esp_http_server
         esp_netif
+        esp_partition
         esp_psram
+        esp_rom
         esp_timer
         esp_wifi
         nvs_flash

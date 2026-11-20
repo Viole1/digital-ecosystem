@@ -24,6 +24,8 @@ struct ResourceMetrics {
     bool wifi_connected{false};
     int wifi_rssi{0};
     bool heap_guard_engaged{false};    // true while the guard is forcing an auto-pause
+    // NaN if the sensor could not be read (e.g. install failed); see resource_monitor.cpp.
+    float chip_temperature_c{0.0f};
 };
 
 struct ResourceMonitor {
