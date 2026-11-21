@@ -59,6 +59,14 @@ ResourceMetrics resource_monitor_copy(ResourceMonitor& monitor) {
     return monitor.metrics;
 }
 
+void resource_monitor_record_broadcast(
+    ResourceMonitor& monitor, std::uint32_t send_duration_us, std::uint32_t attempted, std::uint32_t dropped) {
+    MonitorLock lock(monitor);
+    monitor.metrics.ws_last_send_duration_us = send_duration_us;
+    monitor.metrics.ws_frames_attempted += attempted;
+    monitor.metrics.ws_frames_dropped += dropped;
+}
+
 void memory_guard_task(void* arg) {
     auto* args = static_cast<MemoryGuardArgs*>(arg);
     bool guard_engaged = false;

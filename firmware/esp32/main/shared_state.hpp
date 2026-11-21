@@ -3,6 +3,8 @@
 #include "analytics/lineage_color.hpp"
 #include "simulation/statistics.hpp"
 
+#include "sdkconfig.h"
+
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
@@ -15,6 +17,11 @@
 // alive than this, the extras are simply left out of the web view -- the simulation itself does
 // not know or care about this limit.
 inline constexpr std::size_t MaxSnapshotOrganisms = 256;
+
+// World size is fixed at build time (Kconfig, not runtime-configurable), so unlike the organism
+// list above this needs no separate cap -- it's exactly the number of cells there are.
+inline constexpr std::size_t WorldCellCount =
+    static_cast<std::size_t>(CONFIG_DIGITAL_ECOSYSTEM_WORLD_WIDTH) * CONFIG_DIGITAL_ECOSYSTEM_WORLD_HEIGHT;
 
 // A plain-data view of one organism for the web server: enough to draw it and to tell its lineage
 // apart, without the genome bytes or VM state (see web_organism_detail() for the full picture).
@@ -53,6 +60,14 @@ struct PublicState {
     std::uint32_t lineage_records{};  // records kept by LineageTracker (the family tree of the living)
     std::size_t organism_count{};     // <= MaxSnapshotOrganisms, see above
     std::array<OrganismView, MaxSnapshotOrganisms> organisms{};
+
+    // Per-cell energy, row-major (index = y * world_width + x, matching World::index()), scaled
+    // from each cell's own 0..maximum_energy() range down to a single byte (0 = empty, 255 = at
+    // that cell's own maximum). Lets the frontend draw where energy currently sits -- and, since
+    // spring cells regenerate back up between harvests while plain cells don't, where the world's
+    // permanent light/chemical springs are -- without also having to send each cell's raw capacity.
+    std::array<std::uint8_t, WorldCellCount> light_energy{};
+    std::array<std::uint8_t, WorldCellCount> chemical_energy{};
 
     // How the simulation is actually keeping up with ticks_per_second, resampled every ~15s (see
     // RateWindowUs in simulation_task.cpp) and held steady between resamples. simulation_load is

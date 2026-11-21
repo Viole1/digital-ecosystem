@@ -48,6 +48,11 @@ export interface SimState {
   lineage_records: number;
   world_width: number;
   world_height: number;
+  // Per-cell energy, row-major (index = y * world_width + x), each scaled 0..255 against that
+  // cell's own capacity -- 0 is empty, 255 is full. Springs show up as cells that stay bright
+  // between harvests (they regenerate), plain cells don't. See shared_state.hpp.
+  light_energy: number[];
+  chemical_energy: number[];
   // How the simulation is actually keeping up with ticks_per_second; see shared_state.hpp.
   achieved_ticks_per_second: number;
   average_tick_time_us: number;
@@ -80,6 +85,11 @@ export interface Metrics {
   heap_guard_engaged: boolean;
   // null if the ESP32-S3's built-in temperature sensor failed to install (see resource_monitor.cpp).
   chip_temperature_c: number | null;
+  // WebSocket broadcast health, cumulative since boot (divide dropped by attempted for a rate over
+  // whatever window you polled this at); see resource_monitor.hpp.
+  ws_frames_attempted: number;
+  ws_frames_dropped: number;
+  ws_last_send_duration_us: number;
 }
 
 // One point on the on-device, long-term memory/population trend (see history_buffer.hpp);

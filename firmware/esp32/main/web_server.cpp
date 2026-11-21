@@ -8,6 +8,7 @@
 
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -69,9 +70,25 @@ std::string build_epoch_json(const EpochSummary& epoch) {
         + build_statistics_json(epoch.statistics) + "}";
 }
 
+// Appends a flat JSON array of small integers (0..255 here). Built incrementally with snprintf
+// rather than one giant format string: WorldCellCount depends on Kconfig's world size, so the
+// array can't be sized into a fixed-format buf like the rest of build_state_json() is.
+void append_byte_array_json(std::string& json, const std::array<std::uint8_t, WorldCellCount>& cells) {
+    json += '[';
+    char buf[4];
+    for (std::size_t i = 0; i < cells.size(); ++i) {
+        if (i != 0) {
+            json += ',';
+        }
+        std::snprintf(buf, sizeof(buf), "%u", static_cast<unsigned>(cells[i]));
+        json += buf;
+    }
+    json += ']';
+}
+
 std::string build_state_json(const PublicState& state) {
     std::string json;
-    json.reserve(768 + state.organism_count * 96);
+    json.reserve(768 + state.organism_count * 96 + WorldCellCount * 8);
     char buf[640];
 
     std::snprintf(buf, sizeof(buf),
@@ -80,8 +97,7 @@ std::string build_state_json(const PublicState& state) {
         "\"lineage_records\":%u,\"world_width\":%d,\"world_height\":%d,"
         "\"achieved_ticks_per_second\":%.2f,\"average_tick_time_us\":%.1f,"
         "\"simulation_load_percent\":%.1f,\"births_per_minute\":%.2f,\"deaths_per_minute\":%.2f,"
-        "\"average_generation\":%.2f,\"average_energy\":%.1f,\"genetic_diversity_percent\":%.1f,"
-        "\"statistics\":",
+        "\"average_generation\":%.2f,\"average_energy\":%.1f,\"genetic_diversity_percent\":%.1f",
         static_cast<unsigned long long>(state.tick), static_cast<unsigned>(state.population),
         static_cast<unsigned>(state.max_population),
         state.paused ? "true" : "false", state.auto_paused ? "true" : "false",
@@ -92,6 +108,11 @@ std::string build_state_json(const PublicState& state) {
         state.births_per_minute, state.deaths_per_minute,
         state.average_generation, state.average_energy, state.genetic_diversity_percent);
     json += buf;
+    json += ",\"light_energy\":";
+    append_byte_array_json(json, state.light_energy);
+    json += ",\"chemical_energy\":";
+    append_byte_array_json(json, state.chemical_energy);
+    json += ",\"statistics\":";
     json += build_statistics_json(state.statistics);
 
     std::snprintf(buf, sizeof(buf), ",\"epoch\":%u,\"last_epoch\":", static_cast<unsigned>(state.epoch));
@@ -134,7 +155,8 @@ std::string build_metrics_json(const ResourceMetrics& metrics) {
         "\"largest_free_block_internal\":%u,"
         "\"free_heap_psram\":%u,\"min_free_heap_psram\":%u,\"task_count\":%u,"
         "\"simulation_task_stack_headroom\":%u,\"wifi_connected\":%s,\"wifi_rssi\":%d,"
-        "\"heap_guard_engaged\":%s,\"chip_temperature_c\":%s}",
+        "\"heap_guard_engaged\":%s,\"chip_temperature_c\":%s,"
+        "\"ws_frames_attempted\":%u,\"ws_frames_dropped\":%u,\"ws_last_send_duration_us\":%u}",
         static_cast<long long>(metrics.uptime_us / 1000),
         static_cast<unsigned>(metrics.free_heap_internal), static_cast<unsigned>(metrics.min_free_heap_internal),
         static_cast<unsigned>(metrics.largest_free_block_internal),
@@ -142,7 +164,9 @@ std::string build_metrics_json(const ResourceMetrics& metrics) {
         static_cast<unsigned>(metrics.task_count), static_cast<unsigned>(metrics.simulation_task_stack_headroom),
         metrics.wifi_connected ? "true" : "false", metrics.wifi_rssi,
         metrics.heap_guard_engaged ? "true" : "false",
-        format_temperature(metrics.chip_temperature_c).c_str());
+        format_temperature(metrics.chip_temperature_c).c_str(),
+        static_cast<unsigned>(metrics.ws_frames_attempted), static_cast<unsigned>(metrics.ws_frames_dropped),
+        static_cast<unsigned>(metrics.ws_last_send_duration_us));
     return buf;
 }
 
@@ -475,11 +499,30 @@ void web_server_broadcast_task(void*) {
         frame.payload = reinterpret_cast<std::uint8_t*>(const_cast<char*>(json.c_str()));
         frame.len = json.size();
 
+        // Measured separately from building `json` above: that cost is the same regardless of
+        // how often we broadcast, while this loop's cost is exactly what changes (and matters) as
+        // CONFIG_DIGITAL_ECOSYSTEM_BROADCAST_INTERVAL_MS is tuned -- see docs/esp32-autonomy.md.
+        const auto send_started_us = esp_timer_get_time();
+        std::uint32_t dropped = 0;
         for (std::size_t i = 0; i < count; ++i) {
-            // Synchronous send from our own task (not a request context) is fine here: this task
-            // does nothing else, so blocking briefly on a slow client cannot stall the simulation
-            // or other HTTP clients.
-            httpd_ws_send_frame_async(g_server, fds[i], &frame);
+            // httpd_ws_send_frame_async() writes straight to the socket from whatever task calls
+            // it; its own doc says it "should rarely be called directly" outside of a
+            // httpd_queue_work callback, since that races with the httpd worker task's own use of
+            // the same session/socket. Confirmed on hardware: calling it directly from here
+            // worked at 100-500ms broadcast intervals but corrupted the WebSocket stream at 50ms
+            // (the client saw "invalid opcode"), i.e. the race window scaled with how often we
+            // broadcast. httpd_ws_send_data() is the documented-safe equivalent for pushing data
+            // from outside a request context: it queues the actual send onto the httpd worker via
+            // httpd_queue_work() and blocks here until that completes, which is fine since this
+            // task does nothing else in the meantime.
+            if (httpd_ws_send_data(g_server, fds[i], &frame) != ESP_OK) {
+                ++dropped;
+            }
+        }
+        const auto send_duration_us = static_cast<std::uint32_t>(esp_timer_get_time() - send_started_us);
+        if (g_deps.monitor) {
+            resource_monitor_record_broadcast(
+                *g_deps.monitor, send_duration_us, static_cast<std::uint32_t>(count), dropped);
         }
     }
 }

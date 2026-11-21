@@ -54,6 +54,21 @@ double energy_fraction(const World& world, ResourceType type) {
     return capacity > 0.0 ? static_cast<double>(world.total_energy(type)) / capacity : 0.0;
 }
 
+// Scales every cell's available_energy() down to a 0..255 byte, each against its *own*
+// maximum_energy() (cells of one resource type share the same maximum in every current scenario,
+// but this stays correct even if a future scenario varied it per cell). world.cells(type) is
+// already row-major in the same order PublicState::light_energy/chemical_energy expect.
+void fill_energy_grid(const World& world, ResourceType type, std::array<std::uint8_t, WorldCellCount>& out) {
+    std::size_t i = 0;
+    for (const auto& cell : world.cells(type)) {
+        const auto maximum = cell.maximum_energy();
+        out[i] = maximum > 0
+            ? static_cast<std::uint8_t>(std::min<std::uint64_t>(255, cell.available_energy() * 255 / maximum))
+            : 0;
+        ++i;
+    }
+}
+
 // Cheap proxy for "how different are the genomes in the population": hashing each genome's raw
 // bytes and counting distinct hashes is O(n log n), unlike actually diffing every pair of genomes
 // (O(n^2), far too slow to afford every published iteration on an ESP32).
@@ -137,6 +152,8 @@ void publish_state(
     state.ticks_per_second = ticks_per_second;
     state.light_fraction = energy_fraction(simulation.world(), ResourceType::Light);
     state.chemical_fraction = energy_fraction(simulation.world(), ResourceType::Chemical);
+    fill_energy_grid(simulation.world(), ResourceType::Light, state.light_energy);
+    fill_energy_grid(simulation.world(), ResourceType::Chemical, state.chemical_energy);
     state.lineage_records = static_cast<std::uint32_t>(lineage.records().size());
     state.epoch = epoch;
     state.has_last_epoch = has_last_epoch;

@@ -26,6 +26,16 @@ struct ResourceMetrics {
     bool heap_guard_engaged{false};    // true while the guard is forcing an auto-pause
     // NaN if the sensor could not be read (e.g. install failed); see resource_monitor.cpp.
     float chip_temperature_c{0.0f};
+
+    // WebSocket broadcast health (see web_server_broadcast_task), refreshed once per broadcast
+    // cycle instead of once a second like the fields above. ws_last_send_duration_us is wall-clock
+    // time spent inside the send loop for one cycle (every connected client, sequentially) -- not
+    // JSON building, which doesn't depend on the broadcast interval. The two counters are
+    // cumulative since boot so the frontend/a developer can derive a drop rate (dropped / attempted)
+    // over any window instead of only ever seeing the latest instant.
+    std::uint32_t ws_frames_attempted{};
+    std::uint32_t ws_frames_dropped{};    // httpd_ws_send_frame_async() returned anything but ESP_OK
+    std::uint32_t ws_last_send_duration_us{};
 };
 
 struct ResourceMonitor {
@@ -35,6 +45,12 @@ struct ResourceMonitor {
 
 void resource_monitor_init(ResourceMonitor& monitor);
 ResourceMetrics resource_monitor_copy(ResourceMonitor& monitor);
+
+// Called once per broadcast cycle by web_server_broadcast_task, after it has sent (or tried to
+// send) a frame to every currently connected client. Kept here rather than done inline in
+// web_server.cpp so the monitor's mutex stays private to this module, same as every other writer.
+void resource_monitor_record_broadcast(
+    ResourceMonitor& monitor, std::uint32_t send_duration_us, std::uint32_t attempted, std::uint32_t dropped);
 
 struct MemoryGuardArgs {
     ResourceMonitor* monitor;

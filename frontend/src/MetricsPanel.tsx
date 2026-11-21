@@ -67,6 +67,15 @@ export function MetricsPanel({ base, state }: { base: string; state: SimState | 
               "в норме"
             )}
           </dd>
+          <dt>WebSocket: отправка кадра</dt>
+          <dd>{(metrics.ws_last_send_duration_us / 1000).toFixed(2)} мс</dd>
+          <dt>WebSocket: потеряно кадров</dt>
+          <dd>
+            {metrics.ws_frames_dropped} / {metrics.ws_frames_attempted}
+            {metrics.ws_frames_attempted > 0 && (
+              <> ({((100 * metrics.ws_frames_dropped) / metrics.ws_frames_attempted).toFixed(2)}%)</>
+            )}
+          </dd>
         </dl>
       )}
       {state && (

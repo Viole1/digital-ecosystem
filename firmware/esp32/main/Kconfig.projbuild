@@ -41,7 +41,13 @@ menu "Digital Ecosystem"
         default 32
         range 1 1000
         help
-            How many simulation ticks per second to aim for when not paused.
+            How many simulation ticks per second to aim for when not paused. 32 is the stable
+            default. 48 was also confirmed on real ESP32-S3 N16R8 hardware at 160MHz to leave
+            comfortable headroom (~51% simulation_load_percent per /api/state, see
+            docs/esp32-autonomy.md), but this iteration deliberately holds the tick rate fixed at
+            32 while tuning the independent WebSocket broadcast interval below, so the two changes
+            are not conflated -- raise this again only once broadcast tuning is settled, and check
+            achieved_ticks_per_second actually keeps up, not just that this number changed.
 
     config DIGITAL_ECOSYSTEM_LINEAGE_MAX_DEPTH
         int "Lineage history depth (generations)"
@@ -103,9 +109,17 @@ menu "Digital Ecosystem"
 
     config DIGITAL_ECOSYSTEM_BROADCAST_INTERVAL_MS
         int "WebSocket broadcast interval (ms)"
-        default 500
+        default 50
         help
             How often connected WebSocket clients receive a fresh state snapshot.
+
+            Measured on real ESP32-S3 N16R8 hardware at 32 TPS / 160 MHz / world 32x20 (see
+            docs/esp32-autonomy.md): 500/200/100/50ms all kept the simulation at its target TPS
+            with 0 dropped frames and a flat heap over multi-minute soaks. 50ms was chosen as the
+            default because it gives visibly smoother motion than 500ms while still leaving
+            comfortable headroom -- the real achieved frame rate on Wi-Fi ends up gated by the
+            broadcast send itself (tens of ms per client, see ws_last_send_duration_us in
+            /api/metrics) rather than by this value, so going lower has little further benefit.
 
     config DIGITAL_ECOSYSTEM_HISTORY_INTERVAL_S
         int "On-device metrics history: sample interval (seconds)"

@@ -37,10 +37,14 @@ CONFIG_FREERTOS_UNICORE=n
 CONFIG_FREERTOS_HZ=1000
 
 # --- Performance ---
-# Measured on hardware: with the default -Og at 160 MHz a tick of ~90 organisms took ~44 ms, so the
-# simulation could not reach the default 32 ticks/s. -O2 at 240 MHz is the cheapest fix.
+# -O2 keeps a tick cheap enough that 160MHz (not the chip's max 240MHz) comfortably sustains the
+# default tick rate with headroom to spare -- confirmed on hardware (~51% simulation_load_percent
+# at 48 ticks/s, see docs/esp32-autonomy.md). 160MHz was kept over 240MHz because it measured no
+# worse on anything that matters for 24/7 operation (same WiFi RSSI, slightly *lower* chip
+# temperature) while using less power.
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
-CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y
+CONFIG_ESP32S3_DEFAULT_CPU_FREQ_160=y
 
 # --- Logging ---
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
