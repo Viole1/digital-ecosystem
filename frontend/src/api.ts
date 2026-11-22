@@ -36,6 +36,25 @@ export interface EpochSummary {
   statistics: SimulationStatistics;
 }
 
+// Running totals for one named season, accumulated across the device's whole uptime (not reset
+// on reseed/extinction) -- raw sums rather than pre-divided rates, see SeasonStatsPanel.tsx for
+// the derived births/minute, average population, etc. Mirrors firmware's SeasonStatistics.
+export interface SeasonStatistics {
+  samples: number;
+  population_sum: number;
+  energy_sum: number;
+  diversity_sum: number;
+  births: number;
+  deaths: number;
+  light_harvested: number;
+  chemical_harvested: number;
+  // How many epochs ended (population hit zero, world reseeded) while this season was active.
+  // A plain count, not a rate -- unlike the fields above, immune to the "which season's births/
+  // deaths per minute look high only because it happens to contain the post-reseed population
+  // boom" ambiguity (see docs/tuning-presets.md).
+  extinctions: number;
+}
+
 export interface SimState {
   tick: number;
   population: number;
@@ -53,6 +72,9 @@ export interface SimState {
   // between harvests (they regenerate), plain cells don't. See shared_state.hpp.
   light_energy: number[];
   chemical_energy: number[];
+  // Which biome (see experiments/scenarios.hpp) each cell belongs to, row-major like the energy
+  // grids above. Fixed for the whole run -- a pure function of world size and a fixed seed.
+  biome: number[];
   // How the simulation is actually keeping up with ticks_per_second; see shared_state.hpp.
   achieved_ticks_per_second: number;
   average_tick_time_us: number;
@@ -65,7 +87,23 @@ export interface SimState {
   average_generation: number;
   average_energy: number;
   genetic_diversity_percent: number;
+  // Absolute numerator behind genetic_diversity_percent (distinct genomes / population). Useful
+  // alongside the percentage: a shrinking population can show a *rising* diversity percentage
+  // purely from losing organisms, with the same or fewer distinct genomes actually surviving.
+  unique_genome_count: number;
+  // Which of the four named seasons is active (see core/season_cycle.hpp), how far through it
+  // the world is (0..1, including its blend into the next season), and whether seasons are
+  // enabled at all -- an older resumed snapshot saved before this feature existed has them off.
+  season_enabled: boolean;
+  season_index: number;
+  season_name: string;
+  season_progress: number;
+  // Indexed like season_index: [spring, summer, autumn, winter].
+  season_stats: [SeasonStatistics, SeasonStatistics, SeasonStatistics, SeasonStatistics];
   epoch: number;
+  // How long the epoch in progress has been running, distinct from Metrics.uptime_ms (which never
+  // resets across reseeds) -- see shared_state.hpp's epoch_elapsed_ms.
+  epoch_elapsed_ms: number;
   has_last_epoch: boolean;
   last_epoch: EpochSummary | null;
   organisms: Organism[];
@@ -83,6 +121,7 @@ export interface Metrics {
   wifi_connected: boolean;
   wifi_rssi: number;
   heap_guard_engaged: boolean;
+  temp_guard_engaged: boolean;
   // null if the ESP32-S3's built-in temperature sensor failed to install (see resource_monitor.cpp).
   chip_temperature_c: number | null;
   // WebSocket broadcast health, cumulative since boot (divide dropped by attempted for a rate over

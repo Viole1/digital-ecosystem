@@ -10,6 +10,7 @@ add_library(DigitalEcosystemCore
     src/core/environment.cpp
     src/core/environment_scheduler.cpp
     src/core/organism.cpp
+    src/core/season_cycle.cpp
     src/core/world.cpp
     src/experiments/scenarios.cpp
     src/experiments/strategies.cpp

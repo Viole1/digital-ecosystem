@@ -69,7 +69,12 @@ void resource_monitor_record_broadcast(
 
 void memory_guard_task(void* arg) {
     auto* args = static_cast<MemoryGuardArgs*>(arg);
-    bool guard_engaged = false;
+    bool heap_guard_engaged = false;
+    bool temp_guard_engaged = false;
+    // Tracks what was last actually sent to the simulation task, so that two independent guards
+    // (heap and temperature) sharing the same AutoPause/AutoResume signal never fight each other:
+    // a resume is only sent once *both* guards have cleared, not as soon as either one does.
+    bool guard_paused_sent = false;
 
     constexpr std::size_t WarningBytes = static_cast<std::size_t>(CONFIG_DIGITAL_ECOSYSTEM_HEAP_WARNING_KB) * 1024;
     constexpr std::size_t CriticalBytes = static_cast<std::size_t>(CONFIG_DIGITAL_ECOSYSTEM_HEAP_CRITICAL_KB) * 1024;
@@ -77,20 +82,23 @@ void memory_guard_task(void* arg) {
     static_assert(RecoverBytes > CriticalBytes,
                   "the recovery threshold must be above the critical one, or the guard would flap");
 
+    constexpr float TempWarningC = static_cast<float>(CONFIG_DIGITAL_ECOSYSTEM_TEMP_WARNING_C);
+    constexpr float TempCriticalC = static_cast<float>(CONFIG_DIGITAL_ECOSYSTEM_TEMP_CRITICAL_C);
+    constexpr float TempRecoverC = static_cast<float>(CONFIG_DIGITAL_ECOSYSTEM_TEMP_RECOVER_C);
+    static_assert(TempRecoverC < TempCriticalC,
+                  "the recovery threshold must be below the critical one, or the guard would flap");
+
     while (true) {
         const auto free_internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
 
-        if (!guard_engaged && free_internal < CriticalBytes) {
+        if (!heap_guard_engaged && free_internal < CriticalBytes) {
             ESP_LOGE(Tag, "internal heap critical: %u bytes free -- auto-pausing the simulation",
                      static_cast<unsigned>(free_internal));
-            send_control(args->control_queue, ControlMessage{ ControlCommand::AutoPause, 0 });
-            guard_engaged = true;
-        } else if (guard_engaged && free_internal > RecoverBytes) {
-            ESP_LOGW(Tag, "internal heap recovered: %u bytes free -- resuming the simulation",
-                     static_cast<unsigned>(free_internal));
-            send_control(args->control_queue, ControlMessage{ ControlCommand::AutoResume, 0 });
-            guard_engaged = false;
-        } else if (!guard_engaged && free_internal < WarningBytes) {
+            heap_guard_engaged = true;
+        } else if (heap_guard_engaged && free_internal > RecoverBytes) {
+            ESP_LOGW(Tag, "internal heap recovered: %u bytes free", static_cast<unsigned>(free_internal));
+            heap_guard_engaged = false;
+        } else if (!heap_guard_engaged && free_internal < WarningBytes) {
             ESP_LOGW(Tag, "internal heap low: %u bytes free", static_cast<unsigned>(free_internal));
         }
 
@@ -100,6 +108,27 @@ void memory_guard_task(void* arg) {
         float temperature_c = std::nanf("");
         if (g_temperature_sensor != nullptr) {
             temperature_sensor_get_celsius(g_temperature_sensor, &temperature_c);
+        }
+
+        // A NaN/unreadable temperature never engages or blocks recovery of this guard -- hardware
+        // that cannot measure its own temperature should degrade to "no thermal protection", not
+        // "permanently paused". Only an actual reading above the threshold counts.
+        if (!temp_guard_engaged && temperature_c > TempCriticalC) {
+            ESP_LOGE(Tag, "chip temperature critical: %.1f degC -- auto-pausing the simulation",
+                     static_cast<double>(temperature_c));
+            temp_guard_engaged = true;
+        } else if (temp_guard_engaged && temperature_c < TempRecoverC) {
+            ESP_LOGW(Tag, "chip temperature recovered: %.1f degC", static_cast<double>(temperature_c));
+            temp_guard_engaged = false;
+        } else if (!temp_guard_engaged && temperature_c > TempWarningC) {
+            ESP_LOGW(Tag, "chip temperature high: %.1f degC", static_cast<double>(temperature_c));
+        }
+
+        const bool should_be_paused = heap_guard_engaged || temp_guard_engaged;
+        if (should_be_paused != guard_paused_sent) {
+            send_control(args->control_queue,
+                         ControlMessage{ should_be_paused ? ControlCommand::AutoPause : ControlCommand::AutoResume, 0 });
+            guard_paused_sent = should_be_paused;
         }
 
         {
@@ -117,10 +146,12 @@ void memory_guard_task(void* arg) {
                 : 0;
             metrics.wifi_connected = wifi_ok;
             metrics.wifi_rssi = wifi_ok ? ap_info.rssi : 0;
-            metrics.heap_guard_engaged = guard_engaged;
+            metrics.heap_guard_engaged = heap_guard_engaged;
+            metrics.temp_guard_engaged = temp_guard_engaged;
             metrics.chip_temperature_c = temperature_c;
         }
 
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
+

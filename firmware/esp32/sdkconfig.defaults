@@ -10,6 +10,11 @@ CONFIG_IDF_TARGET="esp32s3"
 # snapshot; ESP-IDF disables C++ exceptions by default, so this must be on for it to compile.
 CONFIG_COMPILER_CXX_EXCEPTIONS=y
 CONFIG_COMPILER_CXX_EXCEPTIONS_EMG_POOL_SIZE=4096
+# RTTI stays off (ESP-IDF's default): it turned out NOT to be the cause of the boot crash-loop
+# below, so there is no reason to pay its flash-size cost. The real fix is the `noinline` on
+# load_initial_snapshot() in simulation_task.cpp -- see the comment there and
+# docs/esp32-autonomy.md for the full story (a GCC inlining + C++ exception-handling interaction
+# that silently dropped the try/catch's landing pad once the function got merged into its caller).
 
 # --- PSRAM (N16R8 = octal 8 MB PSRAM) ---
 CONFIG_SPIRAM=y

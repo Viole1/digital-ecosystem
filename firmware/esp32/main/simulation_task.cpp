@@ -2,6 +2,7 @@
 
 #include "analytics/lineage_color.hpp"
 #include "analytics/lineage_tracker.hpp"
+#include "core/season_cycle.hpp"
 #include "experiments/scenarios.hpp"
 #include "persistence/snapshot.hpp"
 #include "simulation/simulation.hpp"
@@ -69,6 +70,20 @@ void fill_energy_grid(const World& world, ResourceType type, std::array<std::uin
     }
 }
 
+// The biome layout (see experiments/scenarios.hpp) is a pure function of world size and
+// DemoWorldSeed, so it is identical on every boot and every reseed -- computed once, before the
+// main loop starts, rather than every publish_state() call.
+std::array<std::uint8_t, WorldCellCount> compute_biome_grid() {
+    RandomGenerator random(DemoWorldSeed);
+    const auto biomes = assign_biomes(
+        CONFIG_DIGITAL_ECOSYSTEM_WORLD_WIDTH, CONFIG_DIGITAL_ECOSYSTEM_WORLD_HEIGHT, random);
+    std::array<std::uint8_t, WorldCellCount> out{};
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        out[i] = static_cast<std::uint8_t>(biomes[i]);
+    }
+    return out;
+}
+
 // Cheap proxy for "how different are the genomes in the population": hashing each genome's raw
 // bytes and counting distinct hashes is O(n log n), unlike actually diffing every pair of genomes
 // (O(n^2), far too slow to afford every published iteration on an ESP32).
@@ -101,6 +116,7 @@ struct EvolutionMetrics {
     double average_generation{};
     double average_energy{};
     double genetic_diversity_percent{};
+    std::uint32_t unique_genome_count{};
 };
 
 EvolutionMetrics compute_evolution_metrics(const Simulation& simulation) {
@@ -127,6 +143,7 @@ EvolutionMetrics compute_evolution_metrics(const Simulation& simulation) {
     const auto unique_end = std::unique(genome_hashes.begin(), genome_hashes.end());
     const auto unique_count = static_cast<double>(std::distance(genome_hashes.begin(), unique_end));
     metrics.genetic_diversity_percent = 100.0 * unique_count / count;
+    metrics.unique_genome_count = static_cast<std::uint32_t>(unique_count);
     return metrics;
 }
 
@@ -142,7 +159,8 @@ void publish_state(
     const EvolutionMetrics& evolution,
     std::uint32_t epoch,
     bool has_last_epoch,
-    const EpochSummary& last_epoch
+    const EpochSummary& last_epoch,
+    std::uint64_t epoch_elapsed_ms
 ) {
     state.tick = simulation.current_tick();
     state.population = static_cast<std::uint32_t>(simulation.organisms().size());
@@ -158,6 +176,16 @@ void publish_state(
     state.epoch = epoch;
     state.has_last_epoch = has_last_epoch;
     state.last_epoch = last_epoch;
+    state.epoch_elapsed_ms = epoch_elapsed_ms;
+
+    const auto& season = simulation.config().season;
+    state.season_enabled = season.enabled;
+    if (season.enabled) {
+        const auto season_state = SeasonCycle(season.season_ticks, season.transition_ticks)
+            .state_at(simulation.current_tick());
+        state.season_index = static_cast<std::uint8_t>(season_state.index);
+        state.season_progress = season_state.progress;
+    }
 
     state.achieved_ticks_per_second = rates.achieved_ticks_per_second;
     state.average_tick_time_us = rates.average_tick_time_us;
@@ -169,6 +197,7 @@ void publish_state(
     state.average_generation = evolution.average_generation;
     state.average_energy = evolution.average_energy;
     state.genetic_diversity_percent = evolution.genetic_diversity_percent;
+    state.unique_genome_count = evolution.unique_genome_count;
 
     const auto& organisms = simulation.organisms();
     state.organism_count = std::min(organisms.size(), MaxSnapshotOrganisms);
@@ -201,17 +230,66 @@ Snapshot make_demo() {
 // to a fresh demo scenario, exactly as on a first-ever boot, if persistence is disabled, no slot
 // holds a valid save, or the saved text turns out to be unreadable (defensive: a corrupted save
 // must never be fatal).
-Snapshot load_initial_snapshot(const SnapshotStore& store) {
+//
+// noinline: this try/catch must stay in its own stack frame. When the compiler inlined this whole
+// function into the much larger simulation_task(), the try/catch landing pad stopped being found
+// at all -- the thrown exception propagated straight past it into std::terminate()/abort(), a boot
+// crash-loop discovered the hard way by booting with an older-format snapshot already on flash.
+__attribute__((noinline)) Snapshot load_initial_snapshot(const SnapshotStore& store) {
 #if CONFIG_DIGITAL_ECOSYSTEM_PERSIST_SNAPSHOTS
     if (const auto& text = store.load()) {
         try {
             std::istringstream in(*text);
             auto snapshot = read_snapshot(in);
+
+            // The world's own width/height travel inside the snapshot (see write_snapshot()),
+            // independent of Kconfig -- so a save made before CONFIG_DIGITAL_ECOSYSTEM_WORLD_WIDTH/
+            // HEIGHT were last changed can still parse perfectly, just at the *old* size. Nothing
+            // downstream of here re-checks that against the Kconfig size: PublicState's grids
+            // (light_energy, chemical_energy, biome) are sized for the *current* world, and
+            // build_state_json() reports the current world's width/height alongside them, so a
+            // restored world of a different size would silently desync the two -- the frontend
+            // would index the grids with the wrong row length instead of a clean error. Simplest
+            // safe choice: treat a size mismatch the same as any other incompatible save.
+            if (snapshot.simulation.world.width() != CONFIG_DIGITAL_ECOSYSTEM_WORLD_WIDTH
+                || snapshot.simulation.world.height() != CONFIG_DIGITAL_ECOSYSTEM_WORLD_HEIGHT) {
+                ESP_LOGW(Tag, "saved snapshot is %ux%u but the firmware now expects %dx%d; "
+                              "starting a fresh world",
+                         static_cast<unsigned>(snapshot.simulation.world.width()),
+                         static_cast<unsigned>(snapshot.simulation.world.height()),
+                         CONFIG_DIGITAL_ECOSYSTEM_WORLD_WIDTH, CONFIG_DIGITAL_ECOSYSTEM_WORLD_HEIGHT);
+                return make_demo();
+            }
+
+            // Season timing (season_ticks/transition_ticks) is also saved inside the snapshot, not
+            // read from Kconfig -- so, just like the world size above, a save made before these were
+            // last retuned (see docs/tuning-presets.md's "Seasons and biomes") would otherwise keep
+            // running with stale timing forever, silently out of sync with the values the firmware
+            // was just rebuilt with. Compared against SeasonConfig{}'s compiled-in defaults, the
+            // same reference scenarios.cpp builds a fresh world from.
+            if (const SeasonConfig defaults{};
+                snapshot.simulation.config.season.season_ticks != defaults.season_ticks
+                || snapshot.simulation.config.season.transition_ticks != defaults.transition_ticks) {
+                ESP_LOGW(Tag, "saved snapshot used season_ticks=%llu/transition_ticks=%llu but the "
+                              "firmware now defaults to %llu/%llu; starting a fresh world",
+                         static_cast<unsigned long long>(snapshot.simulation.config.season.season_ticks),
+                         static_cast<unsigned long long>(snapshot.simulation.config.season.transition_ticks),
+                         static_cast<unsigned long long>(defaults.season_ticks),
+                         static_cast<unsigned long long>(defaults.transition_ticks));
+                return make_demo();
+            }
+
             ESP_LOGI(Tag, "resuming saved simulation at tick %llu",
                      static_cast<unsigned long long>(snapshot.simulation.current_tick));
             return snapshot;
         } catch (const std::exception& error) {
             ESP_LOGW(Tag, "saved snapshot was unreadable (%s); starting a fresh world", error.what());
+        } catch (...) {
+            // Belt-and-braces: catching the base std::exception above should already cover every
+            // failure read_snapshot() can throw, but a corrupted save must never be allowed to
+            // crash the device (that would defeat the whole point of persistence -- see
+            // docs/esp32-autonomy.md), so fall back the same way for literally anything else too.
+            ESP_LOGW(Tag, "saved snapshot was unreadable (unknown error); starting a fresh world");
         }
     }
 #else
@@ -246,6 +324,7 @@ void simulation_task(void* arg) {
         shared.simulation = simulation.get();
         shared.lineage = lineage.get();
         shared.colors = colors.get();
+        shared.state.biome = compute_biome_grid();
         shared.ready = true;
     }
 
@@ -292,12 +371,29 @@ void simulation_task(void* arg) {
     std::int64_t last_evolution_sample_us = rate_window_start_us;
     EvolutionMetrics evolution_metrics = compute_evolution_metrics(*simulation);
 
+    // Baselines for the per-second deltas folded into shared.state.season_stats (see
+    // SeasonStatistics in shared_state.hpp): births/deaths/harvested-energy as of the last sample,
+    // so each new sample adds only what changed since then. Reset to zero together with the other
+    // reseed-sensitive baselines below, matching a fresh Simulation's counters.
+    std::uint64_t season_births_start = simulation->statistics().births;
+    std::uint64_t season_deaths_start =
+        simulation->statistics().deaths_by_no_energy + simulation->statistics().deaths_by_age;
+    std::uint64_t season_light_start =
+        simulation->statistics().energy_harvested[static_cast<std::size_t>(ResourceType::Light)];
+    std::uint64_t season_chemical_start =
+        simulation->statistics().energy_harvested[static_cast<std::size_t>(ResourceType::Chemical)];
+
     // Epoch = one run of the simulation from a fresh/restored world to extinction. Incremented
     // every time the population hits zero and the world is reseeded (see below); last_epoch then
     // describes the epoch that just ended, for an end-of-run summary on the frontend.
     std::uint32_t epoch = 0;
     bool has_last_epoch = false;
     EpochSummary last_epoch{};
+
+    // When the epoch in progress began -- reset alongside the other reseed-sensitive baselines
+    // below, so epoch_elapsed_ms (see shared_state.hpp) starts over at zero for a fresh world
+    // instead of carrying over the time the previous, now-extinct, epoch had already lived.
+    std::int64_t epoch_start_us = esp_timer_get_time();
 
     ESP_LOGI(Tag, "simulation started: %dx%d world, population cap %d, %d ticks/s",
              CONFIG_DIGITAL_ECOSYSTEM_WORLD_WIDTH, CONFIG_DIGITAL_ECOSYSTEM_WORLD_HEIGHT,
@@ -371,6 +467,13 @@ void simulation_task(void* arg) {
                 auto_paused = true;
                 forced_steps = 0;
                 tick_budget = 0.0f;
+            } catch (...) {
+                // See the catch-all note in load_initial_snapshot(): never let an exception of an
+                // unexpected type escape and crash the device.
+                ESP_LOGE(Tag, "tick() threw an unrecognised error -- auto-pausing");
+                auto_paused = true;
+                forced_steps = 0;
+                tick_budget = 0.0f;
             }
             rate_window_ticks += ticks_executed;
             rate_window_tick_time_us += esp_timer_get_time() - lock_start_us;
@@ -389,6 +492,16 @@ void simulation_task(void* arg) {
                 last_epoch = EpochSummary{ .ticks = simulation->current_tick(), .statistics = simulation->statistics() };
                 has_last_epoch = true;
                 ++epoch;
+
+                // Which season was active when this epoch died (see SeasonStatistics::extinctions
+                // in shared_state.hpp) -- recorded against the *old* simulation/tick, before it is
+                // replaced below, since that is the moment the population actually hit zero.
+                const auto& dying_season = simulation->config().season;
+                if (dying_season.enabled) {
+                    const auto dying_index = SeasonCycle(dying_season.season_ticks, dying_season.transition_ticks)
+                        .state_at(simulation->current_tick()).index;
+                    ++shared.state.season_stats[dying_index].extinctions;
+                }
 
                 auto fresh = make_demo();
                 simulation = std::make_unique<Simulation>(std::move(fresh.simulation));
@@ -415,6 +528,13 @@ void simulation_task(void* arg) {
                 rate_metrics = RateMetrics{};
                 last_evolution_sample_us = rate_window_start_us;
                 evolution_metrics = EvolutionMetrics{};
+                season_births_start = 0;
+                season_deaths_start = 0;
+                season_light_start = 0;
+                season_chemical_start = 0;
+                // season_stats itself is deliberately NOT reset here -- it accumulates across
+                // every epoch for the device's whole uptime, see SeasonStatistics.
+                epoch_start_us = esp_timer_get_time();
 
                 ESP_LOGI(Tag, "epoch %u ended at tick %llu (%llu births, peak population %llu); reseeded",
                          static_cast<unsigned>(epoch),
@@ -458,10 +578,45 @@ void simulation_task(void* arg) {
             if (rate_now_us - last_evolution_sample_us >= EvolutionIntervalUs) {
                 evolution_metrics = compute_evolution_metrics(*simulation);
                 last_evolution_sample_us = rate_now_us;
+
+                // Folds this sample into whichever season is active right now (see
+                // SeasonStatistics in shared_state.hpp). Written straight into shared.state
+                // rather than a local accumulator since it must survive reseeds, and
+                // publish_state() below never touches season_stats.
+                const auto& season = simulation->config().season;
+                if (season.enabled) {
+                    const auto season_index = SeasonCycle(season.season_ticks, season.transition_ticks)
+                        .state_at(simulation->current_tick()).index;
+                    auto& bucket = shared.state.season_stats[season_index];
+
+                    const auto& live_stats_now = simulation->statistics();
+                    const auto deaths_total =
+                        live_stats_now.deaths_by_no_energy + live_stats_now.deaths_by_age;
+                    const auto light_total =
+                        live_stats_now.energy_harvested[static_cast<std::size_t>(ResourceType::Light)];
+                    const auto chemical_total =
+                        live_stats_now.energy_harvested[static_cast<std::size_t>(ResourceType::Chemical)];
+
+                    ++bucket.samples;
+                    bucket.population_sum += simulation->organisms().size();
+                    bucket.energy_sum += evolution_metrics.average_energy;
+                    bucket.diversity_sum += evolution_metrics.genetic_diversity_percent;
+                    bucket.births += live_stats_now.births - season_births_start;
+                    bucket.deaths += deaths_total - season_deaths_start;
+                    bucket.light_harvested += light_total - season_light_start;
+                    bucket.chemical_harvested += chemical_total - season_chemical_start;
+
+                    season_births_start = live_stats_now.births;
+                    season_deaths_start = deaths_total;
+                    season_light_start = light_total;
+                    season_chemical_start = chemical_total;
+                }
             }
 
+            const auto epoch_elapsed_ms =
+                static_cast<std::uint64_t>(std::max<std::int64_t>(0, now_us - epoch_start_us) / 1000);
             publish_state(shared.state, *simulation, *colors, *lineage, paused, auto_paused, ticks_per_second,
-                          rate_metrics, evolution_metrics, epoch, has_last_epoch, last_epoch);
+                          rate_metrics, evolution_metrics, epoch, has_last_epoch, last_epoch, epoch_elapsed_ms);
         }
 
 #if CONFIG_DIGITAL_ECOSYSTEM_PERSIST_SNAPSHOTS

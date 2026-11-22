@@ -1,6 +1,7 @@
 idf_component_register(
     SRCS
         "app_main.cpp"
+        "boot_guard.cpp"
         "control_queue.cpp"
         "history_buffer.cpp"
         "psram_new.cpp"

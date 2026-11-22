@@ -26,7 +26,9 @@ export function EvolutionPanel({ state }: { state: SimState }) {
         <dt>Средняя энергия</dt>
         <dd>{state.average_energy.toFixed(1)}</dd>
         <dt>Генетическое разнообразие</dt>
-        <dd>{state.genetic_diversity_percent.toFixed(1)}%</dd>
+        <dd>
+          {state.genetic_diversity_percent.toFixed(1)}% ({state.unique_genome_count} из {state.population})
+        </dd>
         <dt>Частота мутаций</dt>
         <dd>{mutationRate.toFixed(1)}%</dd>
       </dl>

@@ -1,7 +1,9 @@
 #include "simulation/simulation.hpp"
 #include "core/energy_costs.hpp"
+#include "core/season_cycle.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -148,8 +150,23 @@ void Simulation::tick() {
     // 1. Apply the scheduled rates, regenerate environmental resources and drop new energy.
     for (std::size_t i = 0; i < ResourceCount; ++i) {
         const auto type = static_cast<ResourceType>(i);
+
+        // Seasons scale each cell's *base* rate (its fixed, biome-designed intensity), not the
+        // mutable "current" rate set_rates() just wrote -- otherwise the scaling would compound
+        // every tick instead of always starting from the same fixed point. One SeasonCycle is
+        // constructed per resource type per tick: cheap (two integers, no heap) and avoids adding
+        // a season_cycle_ member that would need to stay in sync with config_.season.
+        const double season_factor = config_.season.enabled
+            ? SeasonCycle(config_.season.season_ticks, config_.season.transition_ticks).multiplier(type, current_tick_)
+            : 1.0;
+
         for (auto& cell : world_.cells(type)) {
             schedulers_[i].apply(cell, current_tick_);
+            if (config_.season.enabled) {
+                const auto scaled = static_cast<std::uint32_t>(
+                    std::lround(cell.base_regeneration_rate() * season_factor));
+                cell.set_rates(scaled, cell.harvest_rate());
+            }
             cell.regenerate();
         }
     }

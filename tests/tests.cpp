@@ -3,6 +3,7 @@
 #include "analytics/lineage_tracker.hpp"
 #include "analytics/organism_inspector.hpp"
 #include "core/energy_costs.hpp"
+#include "core/season_cycle.hpp"
 #include "experiments/scenarios.hpp"
 #include "experiments/strategies.hpp"
 #include "genetics/genome_diff.hpp"
@@ -18,6 +19,7 @@
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 
@@ -301,6 +303,114 @@ void test_harvest_limit_is_per_pool() {
 
     // Maintenance 2 and 4 instructions cost 6 energy, harvesting gives 8.
     CHECK(simulation.organisms().front().energy == EnergyCosts::InitialEnergy - 6 + 8);
+}
+
+void test_environment_tracks_base_regeneration_rate() {
+    // The plain constructor treats its regeneration_rate as the base -- the common case, where a
+    // cell's "current" rate is simply whatever it was built with.
+    Environment environment{ 0, 1000, 10, 1 };
+    CHECK(environment.base_regeneration_rate() == 10);
+
+    // set_rates() (used by EnvironmentScheduler and by seasonal scaling) changes the current rate
+    // but must never move the base, or repeated seasonal scaling would compound every tick.
+    environment.set_rates(3, 1);
+    CHECK(environment.regeneration_rate() == 3 && environment.base_regeneration_rate() == 10);
+
+    // The 5-argument constructor (used only when restoring a snapshot) can set base independently
+    // of the current rate, so a cell resumed mid-season keeps its true biome base.
+    Environment restored{ 0, 1000, 3, 1, 10 };
+    CHECK(restored.regeneration_rate() == 3 && restored.base_regeneration_rate() == 10);
+}
+
+void test_season_cycle_holds_then_blends_smoothly() {
+    const SeasonCycle seasons(100, 20);
+
+    // Most of a season (ticks 0..79) holds its named multiplier exactly.
+    auto spring_start = seasons.state_at(0);
+    CHECK(spring_start.index == 0);
+    CHECK(spring_start.light_multiplier == Seasons[0].light_multiplier);
+
+    auto spring_hold_end = seasons.state_at(79);
+    CHECK(spring_hold_end.index == 0);
+    CHECK(spring_hold_end.light_multiplier == Seasons[0].light_multiplier);
+
+    // The last 20 ticks (80..99) blend linearly towards summer: halfway through the transition
+    // (tick 90, blend = (90-80)/20 = 0.5) the multiplier should be halfway between spring's and
+    // summer's.
+    const auto halfway = seasons.state_at(90);
+    const auto expected = (Seasons[0].light_multiplier + Seasons[1].light_multiplier) / 2.0;
+    CHECK(std::abs(halfway.light_multiplier - expected) < 0.01);
+
+    // Right at the season boundary (tick 100) it has fully become summer's value, with no jump
+    // (same value as the limit approached just before it).
+    const auto summer_start = seasons.state_at(100);
+    CHECK(summer_start.index == 1);
+    CHECK(std::abs(summer_start.light_multiplier - Seasons[1].light_multiplier) < 0.001);
+
+    // The cycle wraps: tick 400 (4 seasons later) is identical to tick 0.
+    const auto wrapped = seasons.state_at(400);
+    CHECK(wrapped.index == 0 && wrapped.light_multiplier == spring_start.light_multiplier);
+
+    // multiplier() picks the right resource out of state_at().
+    CHECK(seasons.multiplier(ResourceType::Light, 0) == Seasons[0].light_multiplier);
+    CHECK(seasons.multiplier(ResourceType::Chemical, 0) == Seasons[0].chemical_multiplier);
+
+    bool rejected_zero_length = false;
+    try {
+        SeasonCycle(0, 0);
+    } catch (const std::invalid_argument&) {
+        rejected_zero_length = true;
+    }
+    CHECK(rejected_zero_length);
+
+    bool rejected_long_transition = false;
+    try {
+        SeasonCycle(100, 100);
+    } catch (const std::invalid_argument&) {
+        rejected_long_transition = true;
+    }
+    CHECK(rejected_long_transition);
+}
+
+void test_simulation_scales_regeneration_with_season() {
+    SimulationConfig config;
+    config.season.enabled = true;
+    config.season.season_ticks = 100;
+    config.season.transition_ticks = 20;
+
+    // A cell whose base rate is 10: at tick 1 (deep in spring) it should regenerate by spring's
+    // light multiplier applied to that base, not by the raw base rate.
+    Simulation simulation(config, Environment{ 0, 1000, 10, 0 });
+    simulation.tick();
+
+    const auto expected = static_cast<std::uint64_t>(std::lround(10 * Seasons[0].light_multiplier));
+    CHECK(cell_energy(simulation) == expected);
+
+    // Disabled by default: an otherwise identical simulation keeps its exact base rate forever.
+    Simulation steady({}, Environment{ 0, 1000, 10, 0 });
+    steady.tick();
+    CHECK(cell_energy(steady) == 10);
+}
+
+void test_assign_biomes_covers_every_cell_and_is_deterministic() {
+    RandomGenerator random_a(7);
+    RandomGenerator random_b(7);
+    const auto biomes_a = assign_biomes(32, 20, random_a);
+    const auto biomes_b = assign_biomes(32, 20, random_b);
+
+    CHECK(biomes_a.size() == 32u * 20u);
+    CHECK(biomes_a == biomes_b);   // same seed, same map
+
+    // Every cell got one of the four known biomes (an invalid enum value would mean a bug in the
+    // nearest-seed search), and, with 8 seeds scattered over 640 cells, more than one biome type
+    // actually shows up (it would be a suspicious generator if every cell landed on one biome).
+    std::set<Biome> seen;
+    for (const auto biome : biomes_a) {
+        CHECK(biome == Biome::LightPlains || biome == Biome::ChemicalFields
+            || biome == Biome::Wasteland || biome == Biome::Transitional);
+        seen.insert(biome);
+    }
+    CHECK(seen.size() > 1);
 }
 
 void test_scheduler_applies_phase_rates() {
@@ -1731,7 +1841,7 @@ void test_damaged_snapshots_are_rejected() {
         return copy;
     };
 
-    CHECK(rejects_snapshot(replace("world 32 20", "world 0 20")));        // an empty world
+    CHECK(rejects_snapshot(replace("world 36 22", "world 0 20")));        // an empty world
     CHECK(rejects_snapshot(replace("config 100", "config -100")));        // a negative number
     CHECK(rejects_snapshot(replace("config 100", "config 0")));           // an impossible configuration
     CHECK(rejects_snapshot(replace("mutation 5000 1", "mutation 5000 7"))); // an unknown mutation mode
@@ -1777,11 +1887,16 @@ void test_simulation_rejects_inconsistent_state() {
 
 void test_demo_scenario_uses_both_resources() {
     // The demo world has real springs of both resources, and a chemical farmer among its founders,
-    // so a short run should harvest energy of both kinds (not just light).
+    // so a long enough run should harvest energy of both kinds (not just light). With the larger,
+    // biome-clustered map the two kinds of springs sit farther apart than in the old uniform-random
+    // world, so finding and exploiting a chemical spring can take over a thousand ticks -- this is
+    // slower, deliberately: a sparser, clustered chemical supply is part of making every season but
+    // winter more competitive (see season_cycle.hpp). 2000 ticks leaves comfortable margin over the
+    // ~1250 it actually takes with the fixed demo seed.
     const auto start = make_demo_snapshot();
     CHECK(start.simulation.world.total_energy(ResourceType::Chemical) > 0);
 
-    const auto after = advance(start, 300);
+    const auto after = advance(start, 2000);
     const auto& harvested = after.simulation.statistics.energy_harvested;
     CHECK(harvested[static_cast<std::size_t>(ResourceType::Light)] > 0);
     CHECK(harvested[static_cast<std::size_t>(ResourceType::Chemical)] > 0);
@@ -1822,95 +1937,110 @@ void test_replay_reproduces_the_experiment() {
 } // namespace
 
 int main() {
-    test_arithmetic_and_halt();
-    test_load_uses_16_bit_constant();
-    test_jumps();
-    test_sense();
-    test_harvest_selects_resource();
-    test_actions();
-    test_errors();
-    test_overflow_and_negative_harvest();
-    test_last_energy_prevents_action();
+    // A crash or uncaught exception during a test would otherwise abort() with no output at all
+    // (std::cout's buffer is never flushed), making the failure impossible to diagnose. Catching
+    // here guarantees at least one line naming the problem.
+    try {
+        test_arithmetic_and_halt();
+        test_load_uses_16_bit_constant();
+        test_jumps();
+        test_sense();
+        test_harvest_selects_resource();
+        test_actions();
+        test_errors();
+        test_overflow_and_negative_harvest();
+        test_last_energy_prevents_action();
 
-    test_invalid_input_is_rejected();
-    test_budget_limits_infinite_loop();
-    test_harvest_is_limited_per_tick();
-    test_harvest_limit_is_per_pool();
-    test_scheduler_applies_phase_rates();
-    test_simulation_follows_schedule();
-    test_world_geometry();
-    test_world_cells();
-    test_move_and_sense_with_direction();
-    test_move_changes_cell_and_costs_energy();
-    test_cells_have_separate_energy();
-    test_offspring_and_returned_energy_stay_in_the_cell();
-    test_organism_must_be_added_inside_the_world();
-    test_schedule_applies_to_every_cell();
-    test_climber_steps_towards_more_light();
-    test_attack_and_leech_actions_and_crowd_sense();
-    test_attack_steals_from_richest_in_cell();
-    test_steal_happens_once_per_tick_and_only_in_the_same_cell();
-    test_attack_can_kill_and_leech_cannot();
-    test_move_modes();
-    test_crowd_sense_counts_other_organisms_around();
-    test_energy_drops();
-    test_new_strategies();
-    test_replication();
-    test_replication_respects_population_limit();
-    test_sleep_skips_ticks();
-    test_halted_organism_still_ages_and_pays_maintenance();
-    test_death_at_maximum_age_returns_energy();
-    test_same_start_gives_same_result();
+        test_invalid_input_is_rejected();
+        test_budget_limits_infinite_loop();
+        test_harvest_is_limited_per_tick();
+        test_harvest_limit_is_per_pool();
+        test_environment_tracks_base_regeneration_rate();
+        test_season_cycle_holds_then_blends_smoothly();
+        test_simulation_scales_regeneration_with_season();
+        test_assign_biomes_covers_every_cell_and_is_deterministic();
+        test_scheduler_applies_phase_rates();
+        test_simulation_follows_schedule();
+        test_world_geometry();
+        test_world_cells();
+        test_move_and_sense_with_direction();
+        test_move_changes_cell_and_costs_energy();
+        test_cells_have_separate_energy();
+        test_offspring_and_returned_energy_stay_in_the_cell();
+        test_organism_must_be_added_inside_the_world();
+        test_schedule_applies_to_every_cell();
+        test_climber_steps_towards_more_light();
+        test_attack_and_leech_actions_and_crowd_sense();
+        test_attack_steals_from_richest_in_cell();
+        test_steal_happens_once_per_tick_and_only_in_the_same_cell();
+        test_attack_can_kill_and_leech_cannot();
+        test_move_modes();
+        test_crowd_sense_counts_other_organisms_around();
+        test_energy_drops();
+        test_new_strategies();
+        test_replication();
+        test_replication_respects_population_limit();
+        test_sleep_skips_ticks();
+        test_halted_organism_still_ages_and_pays_maintenance();
+        test_death_at_maximum_age_returns_energy();
+        test_same_start_gives_same_result();
 
-    test_random_generator();
-    test_mutation_probability_zero_copies_genome();
-    test_mutation_probability_max_changes_every_byte();
-    test_mutation_rate_is_close_to_probability();
-    test_mutation_is_reproducible();
-    test_invalid_mutation_probability_is_rejected();
-    test_offspring_gets_mutated_genome();
-    test_seed_controls_mutations();
-    test_random_genomes_are_safe_for_vm();
+        test_random_generator();
+        test_mutation_probability_zero_copies_genome();
+        test_mutation_probability_max_changes_every_byte();
+        test_mutation_rate_is_close_to_probability();
+        test_mutation_is_reproducible();
+        test_invalid_mutation_probability_is_rejected();
+        test_offspring_gets_mutated_genome();
+        test_seed_controls_mutations();
+        test_random_genomes_are_safe_for_vm();
 
-    test_statistics_count_births_and_mutations();
-    test_statistics_track_peaks_even_after_decline();
-    test_statistics_count_deaths_and_errors();
-    test_snapshot();
-    test_shannon_diversity();
-    test_lifespan_and_offspring_count_dead_organisms_only();
-    test_csv_row_matches_header();
-    test_format_instruction();
-    test_diff_genomes();
-    test_diff_genomes_of_different_length();
-    test_lineage_records_births_and_mutations();
-    test_lineage_without_mutations_and_deaths();
-    test_lineage_retain_ancestry_of();
-    test_lineage_retain_ancestry_of_respects_depth_limit();
-    test_lineage_color_retain_only();
-    test_lineage_csv();
-    test_inspector_describes_organism_and_lineage();
-    test_strategy_index();
+        test_statistics_count_births_and_mutations();
+        test_statistics_track_peaks_even_after_decline();
+        test_statistics_count_deaths_and_errors();
+        test_snapshot();
+        test_shannon_diversity();
+        test_lifespan_and_offspring_count_dead_organisms_only();
+        test_csv_row_matches_header();
+        test_format_instruction();
+        test_diff_genomes();
+        test_diff_genomes_of_different_length();
+        test_lineage_records_births_and_mutations();
+        test_lineage_without_mutations_and_deaths();
+        test_lineage_retain_ancestry_of();
+        test_lineage_retain_ancestry_of_respects_depth_limit();
+        test_lineage_color_retain_only();
+        test_lineage_csv();
+        test_inspector_describes_organism_and_lineage();
+        test_strategy_index();
 
-    test_insert_and_delete_instruction_keep_jumps_working();
-    test_delete_instruction_that_is_a_jump_target();
-    test_structural_edits_reject_impossible_requests();
-    test_structural_mutations_change_the_length();
-    test_structural_mutations_are_off_by_default();
-    test_inspector_shows_insertions_and_deletions();
+        test_insert_and_delete_instruction_keep_jumps_working();
+        test_delete_instruction_that_is_a_jump_target();
+        test_structural_edits_reject_impossible_requests();
+        test_structural_mutations_change_the_length();
+        test_structural_mutations_are_off_by_default();
+        test_inspector_shows_insertions_and_deletions();
 
-    test_random_generator_state_continues_the_sequence();
-    test_snapshot_round_trip_and_continuation();
-    test_snapshot_keeps_schedules_and_pending_requests();
-    test_damaged_snapshots_are_rejected();
-    test_simulation_rejects_inconsistent_state();
-    test_demo_scenario_uses_both_resources();
-    test_replay_reproduces_the_experiment();
-    test_valid_operands_mutation_keeps_opcodes_valid();
-    test_valid_operands_mutation_keeps_resource_direction_and_look_valid();
-    test_valid_operands_mutants_break_less_often();
+        test_random_generator_state_continues_the_sequence();
+        test_snapshot_round_trip_and_continuation();
+        test_snapshot_keeps_schedules_and_pending_requests();
+        test_damaged_snapshots_are_rejected();
+        test_simulation_rejects_inconsistent_state();
+        test_demo_scenario_uses_both_resources();
+        test_replay_reproduces_the_experiment();
+        test_valid_operands_mutation_keeps_opcodes_valid();
+        test_valid_operands_mutation_keeps_resource_direction_and_look_valid();
+        test_valid_operands_mutants_break_less_often();
 
-    if (failures == 0) {
-        std::cout << "All tests passed\n";
+        if (failures == 0) {
+            std::cout << "All tests passed\n";
+        }
+        return failures == 0 ? 0 : 1;
+    } catch (const std::exception& error) {
+        std::cout << "UNCAUGHT EXCEPTION: " << error.what() << std::endl;
+        return 2;
+    } catch (...) {
+        std::cout << "UNCAUGHT UNKNOWN EXCEPTION" << std::endl;
+        return 2;
     }
-    return failures == 0 ? 0 : 1;
 }

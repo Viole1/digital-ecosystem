@@ -3,7 +3,12 @@ import { useMetrics } from "./hooks";
 
 const kb = (bytes: number) => `${(bytes / 1024).toFixed(1)} КБ`;
 
-function formatUptime(ms: number): string {
+// Formats a millisecond duration as "Hч Mм Sс" -- shared by metrics.uptime_ms (how long the
+// ESP32 itself has been powered on) and state.epoch_elapsed_ms (how long the simulation's current
+// epoch has been running, reset on each reseed/extinction -- see shared_state.hpp's
+// epoch_elapsed_ms). Keeping the two visually distinct is the point: a long uptime with a short
+// simulation life means the world keeps dying and restarting even though the board itself is fine.
+function formatDuration(ms: number): string {
   const s = Math.floor(ms / 1000);
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
@@ -27,7 +32,7 @@ export function MetricsPanel({ base, state }: { base: string; state: SimState | 
       ) : (
         <dl className="kv">
           <dt>Аптайм</dt>
-          <dd>{formatUptime(metrics.uptime_ms)}</dd>
+          <dd>{formatDuration(metrics.uptime_ms)}</dd>
           <dt>Температура чипа</dt>
           <dd>
             {metrics.chip_temperature_c === null ? (
@@ -67,6 +72,14 @@ export function MetricsPanel({ base, state }: { base: string; state: SimState | 
               "в норме"
             )}
           </dd>
+          <dt>Сторож температуры</dt>
+          <dd>
+            {metrics.temp_guard_engaged ? (
+              <span className="badge warn">сработал — симуляция приостановлена до остывания</span>
+            ) : (
+              "в норме"
+            )}
+          </dd>
           <dt>WebSocket: отправка кадра</dt>
           <dd>{(metrics.ws_last_send_duration_us / 1000).toFixed(2)} мс</dd>
           <dt>WebSocket: потеряно кадров</dt>
@@ -82,6 +95,8 @@ export function MetricsPanel({ base, state }: { base: string; state: SimState | 
         <>
           <h3>Симуляция</h3>
           <dl className="kv">
+            <dt>Жизнь симуляции</dt>
+            <dd>{formatDuration(state.epoch_elapsed_ms)}</dd>
             <dt>Целевая скорость</dt>
             <dd>{state.ticks_per_second} т/с</dd>
             <dt>Фактическая скорость</dt>

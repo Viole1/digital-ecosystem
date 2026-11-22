@@ -2,6 +2,7 @@
 
 #include "analytics/lineage_tracker.hpp"
 #include "analytics/organism_inspector.hpp"
+#include "core/season_cycle.hpp"
 #include "simulation/simulation.hpp"
 
 #include "sdkconfig.h"
@@ -70,6 +71,34 @@ std::string build_epoch_json(const EpochSummary& epoch) {
         + build_statistics_json(epoch.statistics) + "}";
 }
 
+// One entry per named season (see SeasonStatistics in shared_state.hpp), in season_index order:
+// spring, summer, autumn, winter. Raw sums rather than pre-divided rates -- the frontend derives
+// births/minute, average population, etc. from `samples` itself, keeping the device side a dumb
+// accumulator with nothing to get wrong about units.
+std::string build_season_stats_json(const std::array<SeasonStatistics, 4>& stats) {
+    std::string json = "[";
+    char buf[288];
+    for (std::size_t i = 0; i < stats.size(); ++i) {
+        const auto& s = stats[i];
+        std::snprintf(buf, sizeof(buf),
+            "%s{\"samples\":%llu,\"population_sum\":%llu,\"energy_sum\":%.1f,"
+            "\"diversity_sum\":%.1f,\"births\":%llu,\"deaths\":%llu,"
+            "\"light_harvested\":%llu,\"chemical_harvested\":%llu,\"extinctions\":%u}",
+            i == 0 ? "" : ",",
+            static_cast<unsigned long long>(s.samples),
+            static_cast<unsigned long long>(s.population_sum),
+            s.energy_sum, s.diversity_sum,
+            static_cast<unsigned long long>(s.births),
+            static_cast<unsigned long long>(s.deaths),
+            static_cast<unsigned long long>(s.light_harvested),
+            static_cast<unsigned long long>(s.chemical_harvested),
+            static_cast<unsigned>(s.extinctions));
+        json += buf;
+    }
+    json += ']';
+    return json;
+}
+
 // Appends a flat JSON array of small integers (0..255 here). Built incrementally with snprintf
 // rather than one giant format string: WorldCellCount depends on Kconfig's world size, so the
 // array can't be sized into a fixed-format buf like the rest of build_state_json() is.
@@ -88,7 +117,7 @@ void append_byte_array_json(std::string& json, const std::array<std::uint8_t, Wo
 
 std::string build_state_json(const PublicState& state) {
     std::string json;
-    json.reserve(768 + state.organism_count * 96 + WorldCellCount * 8);
+    json.reserve(768 + state.organism_count * 96 + WorldCellCount * 12 + 900);
     char buf[640];
 
     std::snprintf(buf, sizeof(buf),
@@ -97,7 +126,8 @@ std::string build_state_json(const PublicState& state) {
         "\"lineage_records\":%u,\"world_width\":%d,\"world_height\":%d,"
         "\"achieved_ticks_per_second\":%.2f,\"average_tick_time_us\":%.1f,"
         "\"simulation_load_percent\":%.1f,\"births_per_minute\":%.2f,\"deaths_per_minute\":%.2f,"
-        "\"average_generation\":%.2f,\"average_energy\":%.1f,\"genetic_diversity_percent\":%.1f",
+        "\"average_generation\":%.2f,\"average_energy\":%.1f,\"genetic_diversity_percent\":%.1f,"
+        "\"unique_genome_count\":%u",
         static_cast<unsigned long long>(state.tick), static_cast<unsigned>(state.population),
         static_cast<unsigned>(state.max_population),
         state.paused ? "true" : "false", state.auto_paused ? "true" : "false",
@@ -106,16 +136,30 @@ std::string build_state_json(const PublicState& state) {
         CONFIG_DIGITAL_ECOSYSTEM_WORLD_WIDTH, CONFIG_DIGITAL_ECOSYSTEM_WORLD_HEIGHT,
         state.achieved_ticks_per_second, state.average_tick_time_us, state.simulation_load_percent,
         state.births_per_minute, state.deaths_per_minute,
-        state.average_generation, state.average_energy, state.genetic_diversity_percent);
+        state.average_generation, state.average_energy, state.genetic_diversity_percent,
+        static_cast<unsigned>(state.unique_genome_count));
     json += buf;
+
+    const auto& season_name = state.season_enabled ? Seasons[state.season_index].name : "";
+    std::snprintf(buf, sizeof(buf),
+        ",\"season_enabled\":%s,\"season_index\":%u,\"season_name\":\"%s\",\"season_progress\":%.4f",
+        state.season_enabled ? "true" : "false", static_cast<unsigned>(state.season_index),
+        season_name, state.season_progress);
+    json += buf;
+
     json += ",\"light_energy\":";
     append_byte_array_json(json, state.light_energy);
     json += ",\"chemical_energy\":";
     append_byte_array_json(json, state.chemical_energy);
+    json += ",\"biome\":";
+    append_byte_array_json(json, state.biome);
     json += ",\"statistics\":";
     json += build_statistics_json(state.statistics);
+    json += ",\"season_stats\":";
+    json += build_season_stats_json(state.season_stats);
 
-    std::snprintf(buf, sizeof(buf), ",\"epoch\":%u,\"last_epoch\":", static_cast<unsigned>(state.epoch));
+    std::snprintf(buf, sizeof(buf), ",\"epoch\":%u,\"epoch_elapsed_ms\":%llu,\"last_epoch\":",
+        static_cast<unsigned>(state.epoch), static_cast<unsigned long long>(state.epoch_elapsed_ms));
     json += buf;
     json += state.has_last_epoch ? build_epoch_json(state.last_epoch) : "null";
     json += ",\"organisms\":[";
@@ -155,7 +199,7 @@ std::string build_metrics_json(const ResourceMetrics& metrics) {
         "\"largest_free_block_internal\":%u,"
         "\"free_heap_psram\":%u,\"min_free_heap_psram\":%u,\"task_count\":%u,"
         "\"simulation_task_stack_headroom\":%u,\"wifi_connected\":%s,\"wifi_rssi\":%d,"
-        "\"heap_guard_engaged\":%s,\"chip_temperature_c\":%s,"
+        "\"heap_guard_engaged\":%s,\"temp_guard_engaged\":%s,\"chip_temperature_c\":%s,"
         "\"ws_frames_attempted\":%u,\"ws_frames_dropped\":%u,\"ws_last_send_duration_us\":%u}",
         static_cast<long long>(metrics.uptime_us / 1000),
         static_cast<unsigned>(metrics.free_heap_internal), static_cast<unsigned>(metrics.min_free_heap_internal),
@@ -164,6 +208,7 @@ std::string build_metrics_json(const ResourceMetrics& metrics) {
         static_cast<unsigned>(metrics.task_count), static_cast<unsigned>(metrics.simulation_task_stack_headroom),
         metrics.wifi_connected ? "true" : "false", metrics.wifi_rssi,
         metrics.heap_guard_engaged ? "true" : "false",
+        metrics.temp_guard_engaged ? "true" : "false",
         format_temperature(metrics.chip_temperature_c).c_str(),
         static_cast<unsigned>(metrics.ws_frames_attempted), static_cast<unsigned>(metrics.ws_frames_dropped),
         static_cast<unsigned>(metrics.ws_last_send_duration_us));

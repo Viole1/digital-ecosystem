@@ -15,16 +15,17 @@ menu "Digital Ecosystem"
 
     config DIGITAL_ECOSYSTEM_WORLD_WIDTH
         int "World width (cells)"
-        default 32
+        default 36
         range 1 64
         help
-            Matches the core library's own default scenario (32x20, see experiments/scenarios.hpp)
+            Matches the core library's own default scenario (36x22, see experiments/scenarios.hpp)
             and its two real resources (light and chemical). Each cell holds its own light/chemical
-            pools, so a larger world uses more memory and costs more per tick.
+            pools, so a larger world uses more memory and costs more per tick. Big enough to let
+            the four biomes (see assign_biomes()) each read as a real region instead of a sliver.
 
     config DIGITAL_ECOSYSTEM_WORLD_HEIGHT
         int "World height (cells)"
-        default 20
+        default 22
         range 1 64
 
     config DIGITAL_ECOSYSTEM_MAX_POPULATION
@@ -101,6 +102,33 @@ menu "Digital Ecosystem"
         help
             Free internal heap must climb back above this before an auto-pause triggered by the
             critical threshold is lifted. Must stay above the critical threshold; the gap avoids
+            rapidly flipping between paused and running (hysteresis).
+
+    config DIGITAL_ECOSYSTEM_TEMP_WARNING_C
+        int "Chip temperature warning threshold (degC)"
+        default 65
+        help
+            When the built-in temperature sensor reads above this, a warning is logged so rising
+            heat is visible before it becomes critical. Normal 24/7 operation at 160MHz measured
+            47-50 degC (see docs/esp32-autonomy.md); this leaves generous headroom before anything
+            is done about it.
+
+    config DIGITAL_ECOSYSTEM_TEMP_CRITICAL_C
+        int "Chip temperature critical threshold (degC)"
+        default 75
+        help
+            When the chip reads above this, the memory guard task auto-pauses the simulation
+            (idle CPU generates far less heat than a busy tick loop) until it cools down, exactly
+            like the heap guard above. Kept a few degrees below the temperature sensor's
+            configured measurement ceiling (see resource_monitor.cpp) so the reading stays in its
+            most accurate range right up to the point action is taken.
+
+    config DIGITAL_ECOSYSTEM_TEMP_RECOVER_C
+        int "Chip temperature recovery threshold (degC)"
+        default 65
+        help
+            Chip temperature must drop back below this before an auto-pause triggered by the
+            critical threshold is lifted. Must stay below the critical threshold; the gap avoids
             rapidly flipping between paused and running (hysteresis).
 
     config DIGITAL_ECOSYSTEM_HTTP_PORT

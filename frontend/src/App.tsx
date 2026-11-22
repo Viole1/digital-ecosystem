@@ -9,9 +9,28 @@ import { MetricsPanel } from "./MetricsPanel";
 import { OrganismInspector } from "./OrganismInspector";
 import { OrganismTable } from "./OrganismTable";
 import { PopulationChart } from "./PopulationChart";
+import { SeasonStatsPanel } from "./SeasonStatsPanel";
 import { WorldCanvas } from "./WorldCanvas";
 
 const STORAGE_KEY = "digital-ecosystem.device";
+
+// Matches the fixed order of core/season_cycle.hpp's Seasons array (spring, summer, autumn,
+// winter); the firmware only ever sends the English name, so the emoji/Russian label pairing
+// lives here on the frontend.
+const SEASON_LABELS: Record<string, string> = {
+  spring: "🌱 Весна",
+  summer: "☀️ Лето",
+  autumn: "🍂 Осень",
+  winter: "❄️ Зима",
+};
+
+function formatSeason(state: { season_enabled: boolean; season_name: string; season_progress: number }) {
+  if (!state.season_enabled) {
+    return "выключены";
+  }
+  const label = SEASON_LABELS[state.season_name] ?? state.season_name;
+  return `${label} (${(state.season_progress * 100).toFixed(0)}%)`;
+}
 
 export function App() {
   const [input, setInput] = useState(() => localStorage.getItem(STORAGE_KEY) ?? "");
@@ -72,6 +91,8 @@ export function App() {
                 </dd>
                 <dt>Скорость</dt>
                 <dd>{state.ticks_per_second} т/с</dd>
+                <dt>Сезон</dt>
+                <dd>{formatSeason(state)}</dd>
                 <dt>Свет</dt>
                 <dd>{(state.light_fraction * 100).toFixed(1)}%</dd>
                 <dt>Химия</dt>
@@ -87,6 +108,7 @@ export function App() {
             </section>
             <EpochPanel state={state} />
             <EvolutionPanel state={state} />
+            <SeasonStatsPanel state={state} />
             <section className="panel">
               <h2>Популяция во времени</h2>
               <PopulationChart history={history} maxPopulation={state.max_population} />

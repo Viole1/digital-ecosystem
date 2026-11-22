@@ -11,7 +11,7 @@
 namespace {
 
 constexpr const char* FormatName = "digital-ecosystem-snapshot";
-constexpr int FormatVersion = 2;
+constexpr int FormatVersion = 3;
 constexpr const char* ResourceNames[ResourceCount] = { "light", "chemical" };
 
 // ---- Small helpers ----
@@ -152,6 +152,11 @@ SimulationConfig read_config(Reader& in) {
         drops.per_tick = in.number<std::uint32_t>();
         drops.amount = in.number<std::uint32_t>();
     }
+
+    in.expect("season");
+    config.season.enabled = in.number<int>() != 0;
+    config.season.season_ticks = in.number<std::uint64_t>();
+    config.season.transition_ticks = in.number<std::uint64_t>();
     return config;
 }
 
@@ -170,7 +175,8 @@ World read_world(Reader& in) {
             const auto maximum = in.number<std::uint64_t>();
             const auto regeneration = in.number<std::uint32_t>();
             const auto harvest = in.number<std::uint32_t>();
-            cell = Environment{ available, maximum, regeneration, harvest };
+            const auto base_regeneration = in.number<std::uint32_t>();
+            cell = Environment{ available, maximum, regeneration, harvest, base_regeneration };
         }
     }
     return world;
@@ -321,6 +327,9 @@ void write_config(std::ostream& out, const SimulationConfig& config) {
         out << ' ' << drops.per_tick << ' ' << drops.amount;
     }
     out << '\n';
+
+    out << "season " << (config.season.enabled ? 1 : 0) << ' ' << config.season.season_ticks << ' '
+        << config.season.transition_ticks << '\n';
 }
 
 void write_world(std::ostream& out, const World& world) {
@@ -331,7 +340,8 @@ void write_world(std::ostream& out, const World& world) {
 
         for (const auto& cell : world.cells(static_cast<ResourceType>(i))) {
             out << cell.available_energy() << ' ' << cell.maximum_energy() << ' '
-                << cell.regeneration_rate() << ' ' << cell.harvest_rate() << '\n';
+                << cell.regeneration_rate() << ' ' << cell.harvest_rate() << ' '
+                << cell.base_regeneration_rate() << '\n';
         }
     }
 }

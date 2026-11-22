@@ -5,6 +5,7 @@
 #include "analytics/lineage_tracker.hpp"
 #include "analytics/organism_inspector.hpp"
 #include "core/energy_costs.hpp"
+#include "core/season_cycle.hpp"
 #include "experiments/scenarios.hpp"
 #include "experiments/strategies.hpp"
 #include "persistence/snapshot.hpp"
@@ -30,9 +31,9 @@ namespace {
 constexpr unsigned WindowWidth = 1390;
 constexpr unsigned WindowHeight = 700;
 
-constexpr std::uint16_t GridWidth = 32;
-constexpr std::uint16_t GridHeight = 20;
-constexpr float CellSize = 18.0f;    // smaller than before so the larger grid still fits next to the panels
+constexpr std::uint16_t GridWidth = 36;
+constexpr std::uint16_t GridHeight = 22;
+constexpr float CellSize = 16.0f;    // smaller again so the larger 36x22 world still fits next to the panels
 constexpr sf::Vector2f GridOrigin{ 20.0f, 158.0f };
 constexpr float PanelX = 640.0f;
 constexpr float PanelWidth = 260.0f;
@@ -221,7 +222,7 @@ void draw_graph(sf::RenderTarget& target, float top, float height,
     }
 }
 
-std::string format_stats(const PopulationSnapshot& snapshot, int speed, bool paused) {
+std::string format_stats(const PopulationSnapshot& snapshot, const SimulationConfig& config, int speed, bool paused) {
     std::ostringstream text;
     text << std::fixed << std::setprecision(2)
          << "Tick: " << snapshot.tick << '\n'
@@ -230,6 +231,13 @@ std::string format_stats(const PopulationSnapshot& snapshot, int speed, bool pau
          << "Diversity: " << snapshot.shannon_diversity << '\n'
          << "Max generation: " << snapshot.max_generation << '\n'
          << "Speed: " << speed << " ticks/s" << (paused ? " (paused)" : "");
+
+    if (config.season.enabled) {
+        const auto season = SeasonCycle(config.season.season_ticks, config.season.transition_ticks)
+            .state_at(snapshot.tick);
+        text << "\nSeason: " << Seasons[season.index].name
+             << " (" << std::setprecision(0) << season.progress * 100.0 << "%)";
+    }
     return text.str();
 }
 
@@ -455,7 +463,7 @@ int main() {
 
         const auto snapshot = take_snapshot(simulation);
         text.draw(window, "Digital Ecosystem", { PanelX, 20.0f }, 24, PopulationColor);
-        text.draw(window, format_stats(snapshot, ticks_per_second, paused), { PanelX, 60.0f }, 16, TextColor);
+        text.draw(window, format_stats(snapshot, simulation.config(), ticks_per_second, paused), { PanelX, 60.0f }, 16, TextColor);
 
         text.draw(window, "Light energy left", { PanelX, 190.0f }, 14, LightColor);
         draw_bar(window, 210.0f, history[1].empty() ? 0.0 : history[1].back(), LightColor);

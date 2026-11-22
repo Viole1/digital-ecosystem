@@ -10,10 +10,22 @@ Environment::Environment(
     std::uint32_t regeneration_rate,
     std::uint32_t harvest_rate
 )
+    : Environment(available_energy, maximum_energy, regeneration_rate, harvest_rate, regeneration_rate)
+{
+}
+
+Environment::Environment(
+    std::uint64_t available_energy,
+    std::uint64_t maximum_energy,
+    std::uint32_t regeneration_rate,
+    std::uint32_t harvest_rate,
+    std::uint32_t base_regeneration_rate
+)
     : available_energy_(available_energy),
       maximum_energy_(maximum_energy),
       regeneration_rate_(regeneration_rate),
-      harvest_rate_(harvest_rate)
+      harvest_rate_(harvest_rate),
+      base_regeneration_rate_(base_regeneration_rate)
 {
     if (maximum_energy_ == 0) {
         throw std::invalid_argument(
@@ -82,4 +94,8 @@ std::uint32_t Environment::regeneration_rate() const noexcept {
 
 std::uint32_t Environment::harvest_rate() const noexcept {
     return harvest_rate_;
+}
+
+std::uint32_t Environment::base_regeneration_rate() const noexcept {
+    return base_regeneration_rate_;
 }

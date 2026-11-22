@@ -23,7 +23,8 @@ struct ResourceMetrics {
     std::uint32_t simulation_task_stack_headroom{};
     bool wifi_connected{false};
     int wifi_rssi{0};
-    bool heap_guard_engaged{false};    // true while the guard is forcing an auto-pause
+    bool heap_guard_engaged{false};    // true while the guard is forcing an auto-pause for heap
+    bool temp_guard_engaged{false};    // true while the guard is forcing an auto-pause for heat
     // NaN if the sensor could not be read (e.g. install failed); see resource_monitor.cpp.
     float chip_temperature_c{0.0f};
 
@@ -60,8 +61,9 @@ struct MemoryGuardArgs {
     TaskHandle_t simulation_task_handle;
 };
 
-// Periodic task (see app_main.cpp for placement): samples heap/task/WiFi state, auto-pauses the
-// simulation via the control queue when internal heap gets critically low (with hysteresis so it
-// does not flap), and auto-resumes once it recovers. Never touches the Simulation object itself --
-// only ever sends ControlCommand::AutoPause/AutoResume, exactly like a manual pause would.
+// Periodic task (see app_main.cpp for placement): samples heap/task/WiFi/temperature state,
+// auto-pauses the simulation via the control queue when internal heap gets critically low or the
+// chip gets critically hot (with hysteresis so neither flaps), and auto-resumes once both
+// recover. Never touches the Simulation object itself -- only ever sends
+// ControlCommand::AutoPause/AutoResume, exactly like a manual pause would.
 void memory_guard_task(void* arg);

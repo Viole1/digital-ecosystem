@@ -13,6 +13,15 @@ struct EnergyDrops {
 	std::uint32_t amount{};
 };
 
+// Smoothly scales resource regeneration up and down over a four-season cycle (see SeasonCycle).
+// Disabled by default so every existing scenario and test keeps its exact current behavior unless
+// it opts in.
+struct SeasonConfig {
+	bool enabled{ false };
+	std::uint64_t season_ticks{ 10000 };       // length of one season, ~5.2 minutes at 32 ticks/s
+	std::uint64_t transition_ticks{ 4000 };    // tail of each season spent blending into the next
+};
+
 struct SimulationConfig {
 	std::uint32_t maximum_population{ 100 };
 	std::uint32_t maximum_age{ 1000 };
@@ -21,4 +30,5 @@ struct SimulationConfig {
 	MutationConfig mutation{};
 	std::uint64_t random_seed{ 1 };
 	std::array<EnergyDrops, ResourceCount> drops{};   // indexed by ResourceType
+	SeasonConfig season{};
 };

@@ -342,6 +342,51 @@ function paintEnergyField(ctx: CanvasRenderingContext2D, cx: number, cy: number,
   ctx.fill();
 }
 
+// Faint color per biome (see experiments/scenarios.hpp's Biome enum, which this index order must
+// match): 0=LightPlains, 1=ChemicalFields, 2=Wasteland, 3=Transitional.
+const BIOME_TINTS: Record<number, string> = {
+  0: "255,196,120", // LightPlains: a warm amber wash, echoing the light energy glow
+  1: "110,200,220", // ChemicalFields: a cool teal wash, echoing the chemical energy glow
+  2: "70,70,78",     // Wasteland: a barely-there cold grey -- there is little energy to show here
+  3: "150,140,170",  // Transitional: a neutral, in-between tone
+};
+
+// Painted once per incoming state, beneath the energy heatmap (see drawHeatmap below), as a flat
+// per-cell tint -- subtle enough to read as "terrain" rather than compete with the energy glow
+// drawn on top of it. The biome layout itself never changes during a run (see PublicState::biome
+// in shared_state.hpp, computed once at startup), so this is effectively static, but recomputing
+// it on every state update is cheap (one flat fillRect per cell, no gradients) and keeps this
+// function as simple as drawHeatmap rather than adding a separate caching path for one small,
+// rarely-useful-to-cache array.
+function drawBiomes(
+  biomeRef: React.MutableRefObject<HTMLCanvasElement | null>,
+  state: SimState,
+  width: number,
+  height: number
+) {
+  let biomeCanvas = biomeRef.current;
+  if (!biomeCanvas) {
+    biomeCanvas = document.createElement("canvas");
+    biomeRef.current = biomeCanvas;
+  }
+  if (biomeCanvas.width !== width || biomeCanvas.height !== height) {
+    biomeCanvas.width = width;
+    biomeCanvas.height = height;
+  }
+  const ctx = biomeCanvas.getContext("2d");
+  if (!ctx) return;
+  ctx.clearRect(0, 0, width, height);
+
+  const { world_width, world_height, biome } = state;
+  for (let y = 0; y < world_height; y++) {
+    for (let x = 0; x < world_width; x++) {
+      const rgb = BIOME_TINTS[biome[y * world_width + x] ?? 2] ?? BIOME_TINTS[2];
+      ctx.fillStyle = `rgba(${rgb},0.1)`;
+      ctx.fillRect(x * CELL, y * CELL, CELL, CELL);
+    }
+  }
+}
+
 // Light energy glows warm amber, chemical energy glows cool teal; a cell rich in both brightens
 // toward white where the two overlap (additive blending, see paintEnergyField). Drawn once per
 // incoming state onto an off-screen canvas sized to the world in pixels, then blitted as a whole
@@ -455,6 +500,10 @@ export function WorldCanvas({ state, selectedId, onSelect }: Props) {
   // hot draw loop below would be wasted work for no visible benefit.
   const heatmapRef = useRef<HTMLCanvasElement | null>(null);
 
+  // Off-screen buffer for the biome tint, drawn the same way and for the same reason as
+  // heatmapRef, just beneath it (see drawBiomes/the draw loop below).
+  const biomeRef = useRef<HTMLCanvasElement | null>(null);
+
   // Each organism's on-screen position on the *previous* animation frame, plus when that frame
   // was, so the draw loop can derive an instantaneous speed/direction for the stretch and trail
   // effects without needing to know anything about how interpolation itself works. Rebuilt fresh
@@ -517,6 +566,7 @@ export function WorldCanvas({ state, selectedId, onSelect }: Props) {
     lastEpochRef.current = state.epoch;
 
     drawHeatmap(heatmapRef, state, width, height);
+    drawBiomes(biomeRef, state, width, height);
   }, [state, width, height]);
 
   // The actual draw loop: runs continuously at display refresh rate, independent of how often
@@ -533,6 +583,9 @@ export function WorldCanvas({ state, selectedId, onSelect }: Props) {
 
       ctx.fillStyle = "#0d1016";
       ctx.fillRect(0, 0, width, height);
+      if (biomeRef.current) {
+        ctx.drawImage(biomeRef.current, 0, 0);
+      }
       if (heatmapRef.current) {
         ctx.drawImage(heatmapRef.current, 0, 0);
       }

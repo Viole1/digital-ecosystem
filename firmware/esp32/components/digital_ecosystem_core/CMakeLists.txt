@@ -16,6 +16,7 @@ idf_component_register(
         "${ECOSYSTEM_ROOT}/src/core/environment.cpp"
         "${ECOSYSTEM_ROOT}/src/core/environment_scheduler.cpp"
         "${ECOSYSTEM_ROOT}/src/core/organism.cpp"
+        "${ECOSYSTEM_ROOT}/src/core/season_cycle.cpp"
         "${ECOSYSTEM_ROOT}/src/core/world.cpp"
         "${ECOSYSTEM_ROOT}/src/experiments/scenarios.cpp"
         "${ECOSYSTEM_ROOT}/src/experiments/strategies.cpp"
