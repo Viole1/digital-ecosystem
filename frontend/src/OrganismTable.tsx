@@ -1,13 +1,14 @@
 import { useMemo, useState } from "react";
 import type { Organism } from "./api";
 
-type SortKey = "id" | "parent_id" | "x" | "y" | "energy" | "age" | "generation";
+type SortKey = "id" | "parent_id" | "x" | "y" | "energy" | "hydration" | "age" | "generation";
 
 const COLUMNS: { key: SortKey; label: string }[] = [
   { key: "id", label: "ID" },
   { key: "parent_id", label: "Родитель" },
   { key: "generation", label: "Поколение" },
   { key: "energy", label: "Энергия" },
+  { key: "hydration", label: "Вода" },
   { key: "age", label: "Возраст" },
   { key: "x", label: "X" },
   { key: "y", label: "Y" },

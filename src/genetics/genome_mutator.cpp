@@ -11,7 +11,7 @@ namespace {
 
 constexpr std::uint32_t OpcodeCount = static_cast<std::uint32_t>(Opcode::Leech) + 1;
 constexpr std::uint32_t RegisterCount = VMState::RegisterCount;
-constexpr std::uint32_t SenseTargetCount = static_cast<std::uint32_t>(SenseTarget::Crowd) + 1;
+constexpr std::uint32_t SenseTargetCount = static_cast<std::uint32_t>(SenseTarget::WaterLevel) + 1;
 constexpr std::uint32_t AnyByte = 256;
 
 // How many values the operand accepts: 0..range-1. The operand index is 0 for a, 1 for b, 2 for c.

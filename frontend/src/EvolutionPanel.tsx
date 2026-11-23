@@ -1,11 +1,12 @@
 import type { SimState } from "./api";
+import { totalDeaths as countDeaths } from "./format";
 
 // Health-of-the-run analytics beyond the raw population count, computed live on the ESP32 every
 // iteration (see simulation_task.cpp's publish_state()) -- no need to wait for an extinction to
 // see how the population is actually evolving.
 export function EvolutionPanel({ state }: { state: SimState }) {
   const stats = state.statistics;
-  const totalDeaths = stats.deaths_by_no_energy + stats.deaths_by_age;
+  const totalDeaths = countDeaths(stats);
   const averageLifespan = totalDeaths > 0 ? stats.dead_lifespan_sum / totalDeaths : 0;
   const mutationRate = stats.births > 0 ? (stats.mutated_births / stats.births) * 100 : 0;
 

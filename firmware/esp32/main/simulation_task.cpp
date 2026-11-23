@@ -50,14 +50,17 @@ void prune_history(const Simulation& simulation, LineageTracker& lineage, Lineag
 }
 
 double energy_fraction(const World& world, ResourceType type) {
-    const auto capacity = static_cast<double>(world.cells(type).size())
-        * static_cast<double>(world.cell(type, {}).maximum_energy());
+    // Summed per cell: barren cells (capacity 0, see scenarios.cpp's Wasteland) make the capacity
+    // differ between cells, so one cell's maximum can't stand in for all of them.
+    double capacity = 0.0;
+    for (const auto& cell : world.cells(type)) {
+        capacity += static_cast<double>(cell.maximum_energy());
+    }
     return capacity > 0.0 ? static_cast<double>(world.total_energy(type)) / capacity : 0.0;
 }
 
 // Scales every cell's available_energy() down to a 0..255 byte, each against its *own*
-// maximum_energy() (cells of one resource type share the same maximum in every current scenario,
-// but this stays correct even if a future scenario varied it per cell). world.cells(type) is
+// maximum_energy() (a barren cell, with a maximum of 0, is always 0). world.cells(type) is
 // already row-major in the same order PublicState::light_energy/chemical_energy expect.
 void fill_energy_grid(const World& world, ResourceType type, std::array<std::uint8_t, WorldCellCount>& out) {
     std::size_t i = 0;
@@ -172,6 +175,10 @@ void publish_state(
     state.chemical_fraction = energy_fraction(simulation.world(), ResourceType::Chemical);
     fill_energy_grid(simulation.world(), ResourceType::Light, state.light_energy);
     fill_energy_grid(simulation.world(), ResourceType::Chemical, state.chemical_energy);
+    state.water_fraction = energy_fraction(simulation.world(), ResourceType::Water);
+    state.organic_fraction = energy_fraction(simulation.world(), ResourceType::Organic);
+    fill_energy_grid(simulation.world(), ResourceType::Water, state.water_level);
+    fill_energy_grid(simulation.world(), ResourceType::Organic, state.organic_level);
     state.lineage_records = static_cast<std::uint32_t>(lineage.records().size());
     state.epoch = epoch;
     state.has_last_epoch = has_last_epoch;
@@ -211,6 +218,7 @@ void publish_state(
             .energy = organism.energy,
             .age = organism.age,
             .generation = organism.generation,
+            .hydration = organism.hydration,
             .color = colors.color_of(organism.id)
         };
     }
@@ -352,8 +360,8 @@ void simulation_task(void* arg) {
     std::uint64_t rate_window_ticks = 0;
     std::int64_t rate_window_tick_time_us = 0;
     std::uint64_t rate_window_births_start = simulation->statistics().births;
-    std::uint64_t rate_window_deaths_start =
-        simulation->statistics().deaths_by_no_energy + simulation->statistics().deaths_by_age;
+    std::uint64_t rate_window_deaths_start = simulation->statistics().deaths_by_no_energy +
+        simulation->statistics().deaths_by_age + simulation->statistics().deaths_by_thirst;
     RateMetrics rate_metrics{};
 
     // History samples are appended on a wall-clock cadence, independent of tick progress, so the
@@ -376,8 +384,8 @@ void simulation_task(void* arg) {
     // so each new sample adds only what changed since then. Reset to zero together with the other
     // reseed-sensitive baselines below, matching a fresh Simulation's counters.
     std::uint64_t season_births_start = simulation->statistics().births;
-    std::uint64_t season_deaths_start =
-        simulation->statistics().deaths_by_no_energy + simulation->statistics().deaths_by_age;
+    std::uint64_t season_deaths_start = simulation->statistics().deaths_by_no_energy +
+        simulation->statistics().deaths_by_age + simulation->statistics().deaths_by_thirst;
     std::uint64_t season_light_start =
         simulation->statistics().energy_harvested[static_cast<std::size_t>(ResourceType::Light)];
     std::uint64_t season_chemical_start =
@@ -448,12 +456,12 @@ void simulation_task(void* arg) {
 
             std::uint64_t ticks_executed = 0;
             try {
-                while (forced_steps > 0 && !out_of_time()) {
+                while (forced_steps > 0 && !out_of_time() && !simulation->organisms().empty()) {
                     simulation->tick();
                     --forced_steps;
                     ++ticks_executed;
                 }
-                while (tick_budget >= 1.0f && !out_of_time()) {
+                while (tick_budget >= 1.0f && !out_of_time() && !simulation->organisms().empty()) {
                     simulation->tick();
                     tick_budget -= 1.0f;
                     ++ticks_executed;
@@ -489,17 +497,31 @@ void simulation_task(void* arg) {
                 // (see docs/esp32-autonomy.md, section 3.4). Record a summary of the epoch that
                 // just ended, then reseed a fresh demo scenario so the simulation keeps going
                 // unattended, which is the whole point of a 24/7 board.
-                last_epoch = EpochSummary{ .ticks = simulation->current_tick(), .statistics = simulation->statistics() };
+                const auto& dying_season = simulation->config().season;
+                std::size_t dying_index = 0;
+                if (dying_season.enabled) {
+                    dying_index = SeasonCycle(dying_season.season_ticks, dying_season.transition_ticks)
+                        .state_at(simulation->current_tick()).index;
+                }
+
+                // The tick loops above stop the moment the population hits zero, so `ticks` and
+                // the season recorded here describe the actual moment of extinction rather than
+                // however many empty ticks the rest of that batch would otherwise have run.
+                last_epoch = EpochSummary{
+                    .ticks = simulation->current_tick(),
+                    .duration_ms = static_cast<std::uint64_t>(
+                        std::max<std::int64_t>(0, esp_timer_get_time() - epoch_start_us) / 1000),
+                    .season_enabled = dying_season.enabled,
+                    .season_index = static_cast<std::uint8_t>(dying_index),
+                    .statistics = simulation->statistics()
+                };
                 has_last_epoch = true;
                 ++epoch;
 
                 // Which season was active when this epoch died (see SeasonStatistics::extinctions
                 // in shared_state.hpp) -- recorded against the *old* simulation/tick, before it is
                 // replaced below, since that is the moment the population actually hit zero.
-                const auto& dying_season = simulation->config().season;
                 if (dying_season.enabled) {
-                    const auto dying_index = SeasonCycle(dying_season.season_ticks, dying_season.transition_ticks)
-                        .state_at(simulation->current_tick()).index;
                     ++shared.state.season_stats[dying_index].extinctions;
                 }
 
@@ -562,7 +584,8 @@ void simulation_task(void* arg) {
 
                 const auto& live_stats = simulation->statistics();
                 const std::uint64_t births_now = live_stats.births;
-                const std::uint64_t deaths_now = live_stats.deaths_by_no_energy + live_stats.deaths_by_age;
+                const std::uint64_t deaths_now =
+                                    live_stats.deaths_by_no_energy + live_stats.deaths_by_age + live_stats.deaths_by_thirst;
                 rate_metrics.births_per_minute =
                     static_cast<double>(births_now - rate_window_births_start) / window_seconds * 60.0;
                 rate_metrics.deaths_per_minute =
@@ -590,8 +613,8 @@ void simulation_task(void* arg) {
                     auto& bucket = shared.state.season_stats[season_index];
 
                     const auto& live_stats_now = simulation->statistics();
-                    const auto deaths_total =
-                        live_stats_now.deaths_by_no_energy + live_stats_now.deaths_by_age;
+                    const auto deaths_total = live_stats_now.deaths_by_no_energy +
+                        live_stats_now.deaths_by_age + live_stats_now.deaths_by_thirst;
                     const auto light_total =
                         live_stats_now.energy_harvested[static_cast<std::size_t>(ResourceType::Light)];
                     const auto chemical_total =

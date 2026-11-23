@@ -70,6 +70,7 @@ std::string inspect_organism(
          << "Position: (" << organism.position.x << ", " << organism.position.y << ")\n"
          << "Age: " << organism.age << '\n'
          << "Energy: " << organism.energy << " / " << EnergyCosts::MaximumEnergy << '\n'
+         << "Hydration: " << organism.hydration << " / " << EnergyCosts::MaximumHydration << '\n'
          << "Offspring: " << organism.offspring << '\n'
          << "VM: " << status_name(organism.state.status) << "\n\n";
 

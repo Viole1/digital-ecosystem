@@ -7,7 +7,9 @@ World::World(
     std::uint16_t width,
     std::uint16_t height,
     const Environment& light,
-    const Environment& chemical
+    const Environment& chemical,
+    const Environment& organic,
+    const Environment& water
 )
     : width_(width),
       height_(height)
@@ -19,6 +21,8 @@ World::World(
     const std::size_t count = static_cast<std::size_t>(width) * height;
     cells_[static_cast<std::size_t>(ResourceType::Light)].assign(count, light);
     cells_[static_cast<std::size_t>(ResourceType::Chemical)].assign(count, chemical);
+    cells_[static_cast<std::size_t>(ResourceType::Organic)].assign(count, organic);
+    cells_[static_cast<std::size_t>(ResourceType::Water)].assign(count, water);
 }
 
 std::uint16_t World::width() const noexcept {

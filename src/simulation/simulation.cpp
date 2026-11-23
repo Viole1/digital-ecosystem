@@ -68,7 +68,8 @@ Simulation::Simulation(SimulationState state)
         if (!organism.genome.is_valid()
             || !world_.contains(organism.position)
             || organism.id <= previous_id
-            || organism.id >= next_organism_id_) {
+            || organism.id >= next_organism_id_
+            || organism.hydration > EnergyCosts::MaximumHydration) {
             throw std::invalid_argument("An organism in the state is not consistent");
         }
         previous_id = organism.id;
@@ -147,6 +148,10 @@ void Simulation::set_schedule(ResourceType type, EnvironmentScheduler scheduler)
 void Simulation::tick() {
     ++current_tick_;
 
+    water_access_ = config_.season.enabled
+        ? SeasonCycle(config_.season.season_ticks, config_.season.transition_ticks).state_at(current_tick_).water_access
+        : 1.0;
+
     // 1. Apply the scheduled rates, regenerate environmental resources and drop new energy.
     for (std::size_t i = 0; i < ResourceCount; ++i) {
         const auto type = static_cast<ResourceType>(i);
@@ -171,6 +176,9 @@ void Simulation::tick() {
         }
     }
     drop_energy();
+    if (config_.organic.enabled) {
+        decay_organic();
+    }
 
     // 2. Maintenance, aging and VM execution for organisms that exist now.
     // Offspring are created later in this tick and start acting on the next one.
@@ -240,6 +248,11 @@ void Simulation::service_organism(Organism& organism) {
 
     ++organism.age;
     organism.energy -= std::min(organism.energy, EnergyCosts::Maintenance);
+
+    if (config_.water.enabled) {
+        drink(organism);
+        organism.hydration -= std::min(organism.hydration, EnergyCosts::ThirstPerTick);
+    }
 
     if (is_dead(organism)) {
         return;
@@ -385,7 +398,14 @@ void Simulation::move(Organism& organism, MoveMode mode) {
                 direction = random_direction();
             }
         } else {
-            const auto type = mode == MoveMode::TowardLight ? ResourceType::Light : ResourceType::Chemical;
+            auto type = ResourceType::Light;
+            if (mode == MoveMode::TowardChemical) {
+                type = ResourceType::Chemical;
+            } else if (mode == MoveMode::TowardOrganic) {
+                type = ResourceType::Organic;
+            } else if (mode == MoveMode::TowardWater) {
+                type = ResourceType::Water;
+            }
             const auto& values = context.energy[static_cast<std::size_t>(type)];
             direction = richest_neighbor(values, values[0]);
         }
@@ -436,6 +456,7 @@ void Simulation::steal(Organism& thief, bool is_attack, bool& stole_this_tick) {
     statistics_.energy_stolen += taken;
     if (victim->energy == 0) {
         ++statistics_.kills;
+        killed_this_tick_.push_back(victim->id);
     }
 }
 
@@ -464,18 +485,88 @@ void Simulation::harvest(
 ) {
     const auto index = static_cast<std::size_t>(resource);
     auto& environment = world_.cell(resource, organism.position);
+    const bool is_water = resource == ResourceType::Water;
 
-    const auto rate = environment.harvest_rate();
+    // Water can only be drunk when the water mechanic is on, and a frozen cell yields less of it.
+    if (is_water && !config_.water.enabled) {
+        return;
+    }
+
+    const auto rate = is_water
+        ? static_cast<std::uint32_t>(std::lround(environment.harvest_rate() * water_access_))
+        : environment.harvest_rate();
     const auto tick_limit = rate > harvested_this_tick[index] ? rate - harvested_this_tick[index] : 0;
-    const auto free_capacity = EnergyCosts::MaximumEnergy - organism.energy;
+    const auto free_capacity = is_water
+        ? EnergyCosts::MaximumHydration - organism.hydration
+        : EnergyCosts::MaximumEnergy - organism.energy;
 
     const auto amount = environment.harvest(
         std::min({ requested, tick_limit, free_capacity })
     );
 
-    organism.energy += amount;
+    if (is_water) {
+        organism.hydration += amount;
+    } else {
+        // A dehydrated organism wastes part of what it takes from the environment.
+        organism.energy += amount * harvest_efficiency_percent(organism) / 100;
+    }
     harvested_this_tick[index] += amount;
     statistics_.energy_harvested[index] += amount;
+}
+
+std::uint32_t Simulation::harvest_efficiency_percent(const Organism& organism) const noexcept {
+    if (!config_.water.enabled || organism.hydration >= EnergyCosts::HydrationComfort) {
+        return 100;
+    }
+
+    const auto lost = 100 - EnergyCosts::DehydratedEfficiencyPercent;
+    return EnergyCosts::DehydratedEfficiencyPercent + lost * organism.hydration / EnergyCosts::HydrationComfort;
+}
+
+void Simulation::drink(Organism& organism) {
+    const auto wanted = static_cast<std::uint32_t>(std::lround(EnergyCosts::PassiveDrink * water_access_));
+    const auto free_capacity = EnergyCosts::MaximumHydration - organism.hydration;
+
+    const auto amount = world_.cell(ResourceType::Water, organism.position)
+        .harvest(std::min(wanted, free_capacity));
+
+    organism.hydration += amount;
+    statistics_.energy_harvested[static_cast<std::size_t>(ResourceType::Water)] += amount;
+}
+
+void Simulation::decay_organic() {
+    // Cold slows decay down: while the ground is frozen over, matter only rots every second tick.
+    if (water_access_ < 0.75 && current_tick_ % 2 == 0) {
+        return;
+    }
+
+    auto chemical = world_.cells(ResourceType::Chemical);
+    auto organic = world_.cells(ResourceType::Organic);
+    for (std::size_t i = 0; i < organic.size(); ++i) {
+        const auto stored = organic[i].available_energy();
+        if (stored == 0) {
+            continue;
+        }
+
+        const auto rotten = organic[i].decay(static_cast<std::uint32_t>(
+            std::max<std::uint64_t>(1, stored * EnergyCosts::OrganicDecayPercent / 100)));
+        chemical[i].return_energy(rotten * EnergyCosts::OrganicToChemicalPercent / 100);
+    }
+}
+
+void Simulation::leave_remains(const Organism& organism) {
+    const auto returned =
+        static_cast<std::uint64_t>(organism.energy) * config_.death_energy_return_percent / 100;
+
+    if (!config_.organic.enabled) {
+        world_.cell(ResourceType::Light, organism.position).return_energy(static_cast<std::uint32_t>(returned));
+        return;
+    }
+
+    auto& organic = world_.cell(ResourceType::Organic, organism.position);
+    const auto before = organic.available_energy();
+    organic.return_energy(static_cast<std::uint32_t>(returned) + EnergyCosts::CorpseEnergy);
+    statistics_.organic_deposited += organic.available_energy() - before;
 }
 
 void Simulation::process_replication_requests(const std::vector<std::uint64_t>& order) {
@@ -490,6 +581,7 @@ void Simulation::process_replication_requests(const std::vector<std::uint64_t>& 
         if (parent == nullptr
             || organisms_.size() >= config_.maximum_population
             || parent->energy < EnergyCosts::Reproduction
+            || (config_.water.enabled && parent->hydration < EnergyCosts::ReproductionMinHydration)
             || parent->generation == std::numeric_limits<std::uint32_t>::max()
             || next_organism_id_ == std::numeric_limits<std::uint64_t>::max()) {
             continue;
@@ -508,7 +600,8 @@ void Simulation::process_replication_requests(const std::vector<std::uint64_t>& 
             .age = 0,
             .generation = parent->generation + 1,
             .offspring = 0,
-            .position = parent->position
+            .position = parent->position,
+            .hydration = config_.water.enabled ? EnergyCosts::OffspringHydration : EnergyCosts::MaximumHydration
         };
         const OrganismBorn born{
             .id = offspring.id,
@@ -538,10 +631,12 @@ void Simulation::process_replication_requests(const std::vector<std::uint64_t>& 
             std::max(statistics_.peak_population, static_cast<std::uint64_t>(organisms_.size()));
         notify_born(born);
 
-        // A parent that spent all its energy dies at once and returns nothing.
+        // A parent that spent all its energy dies at once; only its body is left behind.
         if (parent->energy == 0) {
             record_death(*parent);
             ++statistics_.deaths_by_no_energy;
+            ++statistics_.deaths_by_reproduction;
+            leave_remains(*parent);
             std::erase_if(organisms_, [id](const Organism& organism) {
                 return organism.id == id;
             });
@@ -550,7 +645,8 @@ void Simulation::process_replication_requests(const std::vector<std::uint64_t>& 
 }
 
 bool Simulation::is_dead(const Organism& organism) const {
-    return organism.energy == 0 || organism.age >= config_.maximum_age;
+    return organism.energy == 0 || organism.age >= config_.maximum_age
+        || (config_.water.enabled && organism.hydration == 0);
 }
 
 void Simulation::record_death(const Organism& organism) {
@@ -575,16 +671,20 @@ void Simulation::remove_dead_organisms() {
 
         if (it->energy == 0) {
             ++statistics_.deaths_by_no_energy;
+            if (std::find(killed_this_tick_.begin(), killed_this_tick_.end(), it->id) != killed_this_tick_.end()) {
+                ++statistics_.deaths_by_predation;
+            }
+        } else if (config_.water.enabled && it->hydration == 0) {
+            ++statistics_.deaths_by_thirst;
         } else {
             ++statistics_.deaths_by_age;
         }
 
-        const auto returned_energy =
-            static_cast<std::uint64_t>(it->energy) * config_.death_energy_return_percent / 100;
-        world_.cell(ResourceType::Light, it->position)
-            .return_energy(static_cast<std::uint32_t>(returned_energy));
+        leave_remains(*it);
         it = organisms_.erase(it);
     }
+
+    killed_this_tick_.clear();
 }
 
 const std::vector<Organism>& Simulation::organisms() const {

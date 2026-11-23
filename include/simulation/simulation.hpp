@@ -74,6 +74,11 @@ private:
 	std::vector<Organism> organisms_;
 
 	std::set<std::uint64_t> replication_requests_;
+
+	// Victims an ATTACK left without energy during the current tick, so remove_dead_organisms()
+	// can tell a kill from starvation. Always empty between ticks.
+	std::vector<std::uint64_t> killed_this_tick_;
+
 	std::vector<SimulationObserver*> observers_;
 
 	std::uint64_t next_organism_id_{ 1 };
@@ -92,6 +97,10 @@ private:
 	// world grid directly and is always live). move() keeps this snapshot in sync for an
 	// organism's own moves, so an organism always correctly excludes itself from its own cell.
 	std::vector<std::uint16_t> crowd_counts_;
+
+	// How much of the water can be drunk this tick (1 = all of it, less while it is frozen).
+	// Derived from the season at the start of every tick, never saved.
+	double water_access_{ 1.0 };
 
 	Organism* find_organism(std::uint64_t organism_id);
 
@@ -122,6 +131,18 @@ private:
 	void steal(Organism& thief, bool is_attack, bool& stole_this_tick);
 
 	void drop_energy();
+
+	// Organic matter of every cell rots away; part of it becomes chemical energy.
+	void decay_organic();
+
+	// Passive drinking from the water of the organism's cell.
+	void drink(Organism& organism);
+
+	// Percentage of the harvested energy an organism keeps; lower when it is dehydrated.
+	std::uint32_t harvest_efficiency_percent(const Organism& organism) const noexcept;
+
+	// What a dead organism leaves behind in its cell.
+	void leave_remains(const Organism& organism);
 
 	void record_death(const Organism& organism);
 

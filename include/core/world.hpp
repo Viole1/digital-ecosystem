@@ -16,12 +16,16 @@
 class World {
 public:
     // Every cell starts as a copy of the given environment; change single cells with cell().
+    // Organic matter and water default to barren pools (capacity 0), so a world built without
+    // them behaves exactly as it did before they existed.
     // Throws std::invalid_argument if the width or the height is zero.
     World(
         std::uint16_t width,
         std::uint16_t height,
         const Environment& light,
-        const Environment& chemical
+        const Environment& chemical,
+        const Environment& organic = Environment{ 0, 0, 0, 0 },
+        const Environment& water = Environment{ 0, 0, 0, 0 }
     );
 
     std::uint16_t width() const noexcept;

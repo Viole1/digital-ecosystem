@@ -22,6 +22,19 @@ struct SeasonConfig {
 	std::uint64_t transition_ticks{ 4000 };    // tail of each season spent blending into the next
 };
 
+// Hydration: organisms get thirsty, drink from the water pool of their cell, lose energy-gathering
+// efficiency when dehydrated and die of thirst (see EnergyCosts). Disabled by default.
+struct WaterConfig {
+	bool enabled{ false };
+};
+
+// Organic matter: dead organisms leave energy in the organic pool of their cell, where it can be
+// harvested (scavenged) until it decays into chemical energy. Disabled by default; when disabled,
+// returned energy goes into the light pool as it always did.
+struct OrganicConfig {
+	bool enabled{ false };
+};
+
 struct SimulationConfig {
 	std::uint32_t maximum_population{ 100 };
 	std::uint32_t maximum_age{ 1000 };
@@ -31,4 +44,6 @@ struct SimulationConfig {
 	std::uint64_t random_seed{ 1 };
 	std::array<EnergyDrops, ResourceCount> drops{};   // indexed by ResourceType
 	SeasonConfig season{};
+	WaterConfig water{};
+	OrganicConfig organic{};
 };

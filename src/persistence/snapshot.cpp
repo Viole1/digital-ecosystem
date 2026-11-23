@@ -11,8 +11,8 @@
 namespace {
 
 constexpr const char* FormatName = "digital-ecosystem-snapshot";
-constexpr int FormatVersion = 3;
-constexpr const char* ResourceNames[ResourceCount] = { "light", "chemical" };
+constexpr int FormatVersion = 5;
+constexpr const char* ResourceNames[ResourceCount] = { "light", "chemical", "organic", "water" };
 
 // ---- Small helpers ----
 
@@ -78,6 +78,10 @@ void visit_statistics(Statistics& statistics, Visit visit) {
     visit(statistics.dead_offspring_sum);
     visit(statistics.max_generation_reached);
     visit(statistics.peak_population);
+    visit(statistics.deaths_by_predation);
+    visit(statistics.deaths_by_reproduction);
+    visit(statistics.deaths_by_thirst);
+    visit(statistics.organic_deposited);
 }
 
 // Strict: no sign for unsigned types, no spaces, no overflow.
@@ -157,6 +161,11 @@ SimulationConfig read_config(Reader& in) {
     config.season.enabled = in.number<int>() != 0;
     config.season.season_ticks = in.number<std::uint64_t>();
     config.season.transition_ticks = in.number<std::uint64_t>();
+
+    in.expect("water");
+    config.water.enabled = in.number<int>() != 0;
+    in.expect("organic");
+    config.organic.enabled = in.number<int>() != 0;
     return config;
 }
 
@@ -217,6 +226,7 @@ Organism read_organism(Reader& in) {
     organism.offspring = in.number<std::uint32_t>();
     organism.position.x = in.number<std::uint16_t>();
     organism.position.y = in.number<std::uint16_t>();
+    organism.hydration = in.number<std::uint32_t>();
     return organism;
 }
 
@@ -330,6 +340,8 @@ void write_config(std::ostream& out, const SimulationConfig& config) {
 
     out << "season " << (config.season.enabled ? 1 : 0) << ' ' << config.season.season_ticks << ' '
         << config.season.transition_ticks << '\n';
+    out << "water " << (config.water.enabled ? 1 : 0) << '\n';
+    out << "organic " << (config.organic.enabled ? 1 : 0) << '\n';
 }
 
 void write_world(std::ostream& out, const World& world) {
@@ -355,7 +367,7 @@ void write_organism(std::ostream& out, const Organism& organism) {
     out << ' ' << organism.state.sleep_ticks_remaining << ' ' << static_cast<int>(organism.state.status)
         << ' ' << static_cast<int>(organism.state.error) << ' ' << organism.energy << ' ' << organism.age
         << ' ' << organism.generation << ' ' << organism.offspring << ' ' << organism.position.x
-        << ' ' << organism.position.y << '\n';
+        << ' ' << organism.position.y << ' ' << organism.hydration << '\n';
 }
 
 void write_lineage_record(std::ostream& out, const LineageRecord& record) {

@@ -15,18 +15,21 @@ std::string number(std::uint8_t value) {
 }
 
 std::string sense_target(std::uint8_t selector) {
-    constexpr std::array<const char*, 5> names = { "OwnEnergy", "Age", "LightEnergy", "ChemicalEnergy", "Crowd" };
+    constexpr std::array<const char*, 8> names = {
+        "OwnEnergy", "Age", "LightEnergy", "ChemicalEnergy", "Crowd", "Hydration", "OrganicEnergy", "WaterLevel"
+    };
     return selector < names.size() ? names[selector] : "?" + number(selector);
 }
 
 std::string resource(std::uint8_t selector) {
-    constexpr std::array<const char*, ResourceCount> names = { "Light", "Chemical" };
+    constexpr std::array<const char*, ResourceCount> names = { "Light", "Chemical", "Organic", "Water" };
     return selector < names.size() ? names[selector] : "?" + number(selector);
 }
 
 std::string move_mode(std::uint8_t value) {
     constexpr std::array<const char*, MoveModeCount> names = {
-        "North", "East", "South", "West", "Random", "TowardLight", "TowardChemical", "TowardCrowd"
+        "North", "East", "South", "West", "Random", "TowardLight", "TowardChemical", "TowardCrowd",
+        "TowardOrganic", "TowardWater"
     };
     return value < names.size() ? names[value] : "?" + number(value);
 }

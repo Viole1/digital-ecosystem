@@ -44,13 +44,19 @@ std::int32_t sense(
 		return energy(ResourceType::Chemical);
 	case SenseTarget::Crowd:
 		return static_cast<std::int32_t>(std::min(context.crowd[instruction.c], max_value));
+	case SenseTarget::Hydration:
+		return static_cast<std::int32_t>(organism.hydration);
+	case SenseTarget::OrganicEnergy:
+		return energy(ResourceType::Organic);
+	case SenseTarget::WaterLevel:
+		return energy(ResourceType::Water);
 	}
 
 	return 0;
 }
 
 bool is_sense_target(std::uint8_t selector) {
-	return selector <= static_cast<std::uint8_t>(SenseTarget::Crowd);
+	return selector <= static_cast<std::uint8_t>(SenseTarget::WaterLevel);
 }
 
 VMStepResult execute(

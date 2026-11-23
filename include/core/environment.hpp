@@ -29,6 +29,10 @@ public:
 
     void return_energy(std::uint32_t amount);
 
+    // Removes up to `amount` of the stored energy regardless of the harvest rate (natural decay,
+    // not an organism taking it) and returns how much was actually removed.
+    std::uint32_t decay(std::uint32_t amount) noexcept;
+
     // Changes the rates of an existing pool. Used by EnvironmentScheduler and by the seasonal
     // regeneration scaling in Simulation::tick(). Never touches base_regeneration_rate(), so
     // repeated calls (once per tick, while a season is active) scale from the same fixed point

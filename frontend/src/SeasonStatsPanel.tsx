@@ -1,7 +1,7 @@
 import type { SeasonStatistics, SimState } from "./api";
 
 // Column labels in season_index order (0=spring, 1=summer, 2=autumn, 3=winter), matching
-// core/season_cycle.hpp's Seasons array and App.tsx's SEASON_LABELS.
+// core/season_cycle.hpp's Seasons array and format.ts's SEASON_LABELS.
 const SEASON_COLUMNS = ["🌱 Весна", "☀️ Лето", "🍂 Осень", "❄️ Зима"];
 
 function mean(sum: number, samples: number): number {

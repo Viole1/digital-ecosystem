@@ -1,19 +1,13 @@
 import type { SimState } from "./api";
+import { formatDuration } from "./format";
 import { useMetrics } from "./hooks";
 
 const kb = (bytes: number) => `${(bytes / 1024).toFixed(1)} КБ`;
 
-// Formats a millisecond duration as "Hч Mм Sс" -- shared by metrics.uptime_ms (how long the
-// ESP32 itself has been powered on) and state.epoch_elapsed_ms (how long the simulation's current
-// epoch has been running, reset on each reseed/extinction -- see shared_state.hpp's
-// epoch_elapsed_ms). Keeping the two visually distinct is the point: a long uptime with a short
-// simulation life means the world keeps dying and restarting even though the board itself is fine.
-function formatDuration(ms: number): string {
-  const s = Math.floor(ms / 1000);
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  return `${h}ч ${m}м ${s % 60}с`;
-}
+// metrics.uptime_ms (how long the ESP32 itself has been powered on) and state.epoch_elapsed_ms
+// (how long the current epoch has been running, reset on each reseed/extinction) are shown
+// side by side on purpose: a long uptime with a short simulation life means the world keeps
+// dying and restarting even though the board itself is fine.
 
 // Below this, the ESP32-S3 is very likely throttling or close to its rated limit; shown as a
 // warning rather than hidden, since it is exactly the kind of thing a 24/7 deployment should

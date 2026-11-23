@@ -33,6 +33,7 @@ struct OrganismView {
     std::uint32_t energy{};
     std::uint32_t age{};
     std::uint32_t generation{};
+    std::uint32_t hydration{};
     OrganismColor color{};
 };
 
@@ -41,6 +42,9 @@ struct OrganismView {
 // SimulationStatistics instead of duplicating its fields, so both stay in sync automatically.
 struct EpochSummary {
     std::uint64_t ticks{};    // current_tick() when the last organism died
+    std::uint64_t duration_ms{};   // wall-clock length of the epoch, paused time included
+    bool season_enabled{false};
+    std::uint8_t season_index{};   // season active when the population hit zero (0=spring..3=winter)
     SimulationStatistics statistics{};
 };
 
@@ -106,6 +110,12 @@ struct PublicState {
     std::array<std::uint8_t, WorldCellCount> light_energy{};
     std::array<std::uint8_t, WorldCellCount> chemical_energy{};
 
+    // Water and organic matter, scaled exactly like the energy grids above (0 = dry / nothing left,
+    // 255 = at the cell's own capacity), and the share of the world's total capacity that is filled.
+    std::array<std::uint8_t, WorldCellCount> water_level{};
+    std::array<std::uint8_t, WorldCellCount> organic_level{};
+    double water_fraction{};
+    double organic_fraction{};
     // Which biome (see experiments/scenarios.hpp) each cell belongs to, row-major like the energy
     // grids above. The layout is a pure function of world size and DemoWorldSeed, so it is exactly
     // the same on every boot and every reseed -- computed once in simulation_task() before the

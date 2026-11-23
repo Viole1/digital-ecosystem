@@ -11,6 +11,10 @@ struct Season {
 	const char* name;
 	double light_multiplier;
 	double chemical_multiplier;
+	// Water: how fast the water pools refill (spring: melting snow, summer: evaporation, winter:
+	// frozen ground) and how much of it can actually be drunk (winter: partly frozen over).
+	double water_multiplier;
+	double water_access;
 };
 
 // Spring favors mild, balanced growth, summer favors light-harvesting organisms (at the cost of
@@ -46,11 +50,21 @@ struct Season {
 // be the drop-off from summer's peak itself, not which value autumn eventually settles on; see
 // docs/tuning-presets.md's "A real finding from this metric" subsection before changing autumn
 // again -- `transition_ticks` or summer's own peak are the more likely levers to try next.
+// Follow-up (this revision): after ~50 simulated years, winters wiped the population out. The
+// cause was the opposite end of the cycle -- spring and summer were so generous (summer light
+// 1.10) that the population boomed to the cap with no real competition, and winter then had to
+// feed a population sized for summer. Spring and summer are now deliberately leaner (light peak
+// 0.95 instead of 1.10, spring 0.80 as before), and winter is milder (light 0.60, up from 0.45).
+// Chosen from headless sweeps (6 seeds x 10 years each) comparing several tables: a still leaner
+// table (summer 0.90, winter 0.55) starved too many founders in autumn/winter, a more generous one
+// let the population sit at the cap in spring and summer again. This one keeps spring/summer
+// average population ~85% of the cap (was ~95%), winter the lowest (~72%), and extinctions spread
+// over all seasons. Yearly averages: light 0.775, chemical 0.825.
 inline constexpr std::array<Season, 4> Seasons{ {
-	{ "spring", 0.80, 0.95 },
-	{ "summer", 1.10, 0.60 },
-	{ "autumn", 0.70, 0.80 },
-	{ "winter", 0.45, 0.90 },
+	{ "spring", 0.80, 0.90, 1.80, 1.00 },
+	{ "summer", 0.95, 0.75, 0.80, 1.00 },
+	{ "autumn", 0.75, 0.80, 1.00, 1.00 },
+	{ "winter", 0.60, 0.85, 0.35, 0.50 },
 } };
 
 // What the world's seasonal cycle looks like at one particular tick.
@@ -59,6 +73,8 @@ struct SeasonState {
 	double progress{};                 // 0..1 through the current season, including its transition tail
 	double light_multiplier{};
 	double chemical_multiplier{};
+	double water_multiplier{};
+	double water_access{};
 };
 
 // A stateless, pure function of tick (like EnvironmentScheduler, but continuous rather than a

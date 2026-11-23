@@ -27,12 +27,8 @@ Environment::Environment(
       harvest_rate_(harvest_rate),
       base_regeneration_rate_(base_regeneration_rate)
 {
-    if (maximum_energy_ == 0) {
-        throw std::invalid_argument(
-            "Maximum energy must be greater than zero"
-        );
-    }
-
+    // A maximum of zero is allowed: such a cell is barren -- it can never hold, regenerate or
+    // yield any energy, so energy drops landing on it are simply lost.
     if (available_energy_ > maximum_energy_) {
         throw std::invalid_argument(
             "Available energy exceeds maximum energy"
@@ -70,6 +66,12 @@ void Environment::return_energy(std::uint32_t amount) {
         amount,
         remaining
     );
+}
+
+std::uint32_t Environment::decay(std::uint32_t amount) noexcept {
+    const auto removed = std::min<std::uint64_t>(amount, available_energy_);
+    available_energy_ -= removed;
+    return static_cast<std::uint32_t>(removed);
 }
 
 void Environment::set_rates(

@@ -180,7 +180,9 @@ void draw_world(sf::RenderTarget& target, const World& world) {
 
     const auto fraction = [&](ResourceType type, Position position) {
         const auto& cell = world.cell(type, position);
-        return static_cast<float>(cell.available_energy()) / static_cast<float>(cell.maximum_energy());
+        return cell.maximum_energy() == 0
+            ? 0.0f
+            : static_cast<float>(cell.available_energy()) / static_cast<float>(cell.maximum_energy());
     };
 
     for (std::uint16_t y = 0; y < world.height(); ++y) {
@@ -344,8 +346,12 @@ void draw_help(sf::RenderTarget& target, const TextRenderer& text) {
 
 // The energy left in all cells as a fraction of what the cells could hold.
 double energy_stock(const World& world, ResourceType type) {
-    const auto capacity = world.cells(type).size() * world.cell(type, {}).maximum_energy();
-    return static_cast<double>(world.total_energy(type)) / static_cast<double>(capacity);
+    // Summed per cell: barren cells (capacity 0) make the capacity differ between cells.
+    std::uint64_t capacity = 0;
+    for (const auto& cell : world.cells(type)) {
+        capacity += cell.maximum_energy();
+    }
+    return capacity > 0 ? static_cast<double>(world.total_energy(type)) / static_cast<double>(capacity) : 0.0;
 }
 
 constexpr const char* SaveFile = "world.eco";

@@ -1,13 +1,26 @@
 import { useEffect, useRef } from "react";
 import type { Organism, SimState } from "./api";
+import { BIOMES, WASTELAND } from "./format";
+
+export interface WorldLayers {
+  water: boolean;
+  organic: boolean;
+}
 
 interface Props {
+  layers: WorldLayers;
   state: SimState;
   selectedId: number | null;
   onSelect: (id: number | null) => void;
 }
 
 const CELL = 28;
+// Energy below this (on the 0..255 per-cell scale, see PublicState::light_energy) is not drawn at
+// all: a few leftover points in a cell are not worth a glow, and drawing every one of them made
+// the whole map look uniformly covered in blobs.
+const MIN_VISIBLE_ENERGY = 40;
+// Organic matter is sparse (a corpse leaves tens of points, not hundreds), so its threshold is lower.
+const MIN_VISIBLE_ORGANIC = 5;
 // Bounds on how long one interpolation segment is allowed to last, regardless of how many ticks
 // it represents: too short (a burst of updates) would still look like snapping, too long (a
 // stall, a reconnect after a dropped WebSocket) would make organisms visibly lag behind their
@@ -318,8 +331,8 @@ function paintEnergyField(ctx: CanvasRenderingContext2D, cx: number, cy: number,
   // Soft outer field: smaller and less intense than an earlier version, so neighboring cells'
   // glow still blends (additive composite mode, see drawHeatmap) without turning a cluster of
   // high-energy cells into one undifferentiated haze.
-  const radius = CELL * 0.75;
-  const alpha = (value / 255) * 0.35;
+  const radius = CELL * 0.6;
+  const alpha = (value / 255) * 0.3;
   const gradient = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius);
   gradient.addColorStop(0, `rgba(${rgb},${alpha.toFixed(3)})`);
   gradient.addColorStop(1, `rgba(${rgb},0)`);
@@ -342,22 +355,15 @@ function paintEnergyField(ctx: CanvasRenderingContext2D, cx: number, cy: number,
   ctx.fill();
 }
 
-// Faint color per biome (see experiments/scenarios.hpp's Biome enum, which this index order must
-// match): 0=LightPlains, 1=ChemicalFields, 2=Wasteland, 3=Transitional.
-const BIOME_TINTS: Record<number, string> = {
-  0: "255,196,120", // LightPlains: a warm amber wash, echoing the light energy glow
-  1: "110,200,220", // ChemicalFields: a cool teal wash, echoing the chemical energy glow
-  2: "70,70,78",     // Wasteland: a barely-there cold grey -- there is little energy to show here
-  3: "150,140,170",  // Transitional: a neutral, in-between tone
-};
-
-// Painted once per incoming state, beneath the energy heatmap (see drawHeatmap below), as a flat
-// per-cell tint -- subtle enough to read as "terrain" rather than compete with the energy glow
-// drawn on top of it. The biome layout itself never changes during a run (see PublicState::biome
-// in shared_state.hpp, computed once at startup), so this is effectively static, but recomputing
-// it on every state update is cheap (one flat fillRect per cell, no gradients) and keeps this
-// function as simple as drawHeatmap rather than adding a separate caching path for one small,
-// rarely-useful-to-cache array.
+// Painted once per incoming state, beneath the energy heatmap (see drawHeatmap below). Each biome
+// is an opaque, clearly distinct terrain color (see BIOMES in format.ts, whose index order matches
+// experiments/scenarios.hpp's Biome enum) with a light outline wherever two different biomes
+// meet, so regions read at a glance instead of as a faint wash. Wasteland is nearly black with a
+// diagonal hatch: it is barren (no energy can exist there), and that should look like "nothing".
+// The biome layout never changes during a run (see PublicState::biome in shared_state.hpp,
+// computed once at startup), but redrawing it is cheap (a flat fillRect per cell, plus one short
+// line per border/wasteland cell), so it stays as simple as drawHeatmap instead of growing a
+// separate caching path.
 function drawBiomes(
   biomeRef: React.MutableRefObject<HTMLCanvasElement | null>,
   state: SimState,
@@ -378,13 +384,45 @@ function drawBiomes(
   ctx.clearRect(0, 0, width, height);
 
   const { world_width, world_height, biome } = state;
+  const biomeAt = (x: number, y: number) => biome[y * world_width + x] ?? WASTELAND;
+
   for (let y = 0; y < world_height; y++) {
     for (let x = 0; x < world_width; x++) {
-      const rgb = BIOME_TINTS[biome[y * world_width + x] ?? 2] ?? BIOME_TINTS[2];
-      ctx.fillStyle = `rgba(${rgb},0.1)`;
+      const kind = biomeAt(x, y);
+      ctx.fillStyle = (BIOMES[kind] ?? BIOMES[WASTELAND]).color;
       ctx.fillRect(x * CELL, y * CELL, CELL, CELL);
     }
   }
+
+  ctx.strokeStyle = "rgba(255,255,255,0.07)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let y = 0; y < world_height; y++) {
+    for (let x = 0; x < world_width; x++) {
+      if (biomeAt(x, y) !== WASTELAND) continue;
+      ctx.moveTo(x * CELL + CELL * 0.2, y * CELL + CELL * 0.8);
+      ctx.lineTo(x * CELL + CELL * 0.8, y * CELL + CELL * 0.2);
+    }
+  }
+  ctx.stroke();
+
+  ctx.strokeStyle = "rgba(235,240,250,0.55)";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let y = 0; y < world_height; y++) {
+    for (let x = 0; x < world_width; x++) {
+      const kind = biomeAt(x, y);
+      if (x + 1 < world_width && biomeAt(x + 1, y) !== kind) {
+        ctx.moveTo((x + 1) * CELL, y * CELL);
+        ctx.lineTo((x + 1) * CELL, (y + 1) * CELL);
+      }
+      if (y + 1 < world_height && biomeAt(x, y + 1) !== kind) {
+        ctx.moveTo(x * CELL, (y + 1) * CELL);
+        ctx.lineTo((x + 1) * CELL, (y + 1) * CELL);
+      }
+    }
+  }
+  ctx.stroke();
 }
 
 // Light energy glows warm amber, chemical energy glows cool teal; a cell rich in both brightens
@@ -397,6 +435,7 @@ function drawBiomes(
 function drawHeatmap(
   heatmapRef: React.MutableRefObject<HTMLCanvasElement | null>,
   state: SimState,
+  layers: WorldLayers,
   width: number,
   height: number
 ) {
@@ -414,17 +453,28 @@ function drawHeatmap(
   ctx.clearRect(0, 0, width, height);
   ctx.globalCompositeOperation = "lighter";
 
-  const { world_width, world_height, light_energy, chemical_energy } = state;
+  const { world_width, world_height, light_energy, chemical_energy, water_level, organic_level, biome } = state;
   for (let y = 0; y < world_height; y++) {
     for (let x = 0; x < world_width; x++) {
       const i = y * world_width + x;
+      // Wasteland is barren, nothing can be stored there; never draw energy on it.
+      if (biome[i] === WASTELAND) continue;
       const light = light_energy[i] ?? 0;
       const chemical = chemical_energy[i] ?? 0;
-      if (light === 0 && chemical === 0) continue;
+      const water = layers.water ? (water_level?.[i] ?? 0) : 0;
+      const organic = layers.organic ? (organic_level?.[i] ?? 0) : 0;
+      // Nearly-empty cells (a few leftover points of energy) would only add faint haze everywhere.
+      const showLight = light >= MIN_VISIBLE_ENERGY;
+      const showChemical = chemical >= MIN_VISIBLE_ENERGY;
+      const showWater = water >= MIN_VISIBLE_ENERGY;
+      const showOrganic = organic >= MIN_VISIBLE_ORGANIC;
+      if (!showLight && !showChemical && !showWater && !showOrganic) continue;
       const cx = x * CELL + CELL / 2;
       const cy = y * CELL + CELL / 2;
-      paintEnergyField(ctx, cx, cy, light, "255,196,120");
-      paintEnergyField(ctx, cx, cy, chemical, "110,200,220");
+      if (showWater) paintEnergyField(ctx, cx, cy, water, "70,130,255");
+      if (showLight) paintEnergyField(ctx, cx, cy, light, "255,196,120");
+      if (showChemical) paintEnergyField(ctx, cx, cy, chemical, "110,200,220");
+      if (showOrganic) paintEnergyField(ctx, cx, cy, Math.max(organic, 120), "200,120,60");
     }
   }
 
@@ -470,7 +520,7 @@ function drawHeatmap(
  *    from the previous epoch for "the same" id would draw a bogus slide across the whole map.
  *    All interpolation/fade/trail state is dropped and the new population snaps in instead.
  */
-export function WorldCanvas({ state, selectedId, onSelect }: Props) {
+export function WorldCanvas({ state, layers, selectedId, onSelect }: Props) {
   const ref = useRef<HTMLCanvasElement>(null);
   const width = Math.max(1, state.world_width) * CELL;
   const height = Math.max(1, state.world_height) * CELL;
@@ -565,9 +615,14 @@ export function WorldCanvas({ state, selectedId, onSelect }: Props) {
     lastTickRef.current = state.tick;
     lastEpochRef.current = state.epoch;
 
-    drawHeatmap(heatmapRef, state, width, height);
     drawBiomes(biomeRef, state, width, height);
   }, [state, width, height]);
+
+  // Separate from the segment bookkeeping above so that flipping a layer toggle redraws the
+  // heatmap without restarting the organisms' interpolation.
+  useEffect(() => {
+    drawHeatmap(heatmapRef, state, layers, width, height);
+  }, [state, layers, width, height]);
 
   // The actual draw loop: runs continuously at display refresh rate, independent of how often
   // `state` changes, so motion stays smooth even when updates are slow or irregular.

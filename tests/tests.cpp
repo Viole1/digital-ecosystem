@@ -202,8 +202,8 @@ void test_errors() {
     expect_error(encode_program({ {Opcode::Load, 4, 1, 0} }), VMError::InvalidRegister, cost);
     expect_error(encode_program({ {Opcode::Add, 0, 1, 9} }), VMError::InvalidRegister, cost);
     expect_error(encode_program({ {Opcode::Jmp, 5, 0, 0} }), VMError::InvalidAddress, cost);
-    expect_error(encode_program({ {Opcode::Sense, 0, 5, 0} }), VMError::InvalidSelector, cost);
-    expect_error(encode_program({ {Opcode::Harvest, 0, 2, 0} }), VMError::InvalidSelector, cost);
+    expect_error(encode_program({ {Opcode::Sense, 0, 8, 0} }), VMError::InvalidSelector, cost);
+    expect_error(encode_program({ {Opcode::Harvest, 0, 4, 0} }), VMError::InvalidSelector, cost);
 
     // Walking off the end of the genome fetches nothing, so it is free.
     auto organism = make_organism(encode_program({ {Opcode::Nop, 0, 0, 0} }));
@@ -413,6 +413,41 @@ void test_assign_biomes_covers_every_cell_and_is_deterministic() {
     CHECK(seen.size() > 1);
 }
 
+void test_barren_cells_hold_no_energy() {
+    // A zero-capacity cell is allowed (it is how the Wasteland biome is built) and stays empty
+    // whatever regeneration or drops try to put in it.
+    const Environment barren{ 0, 0, 0, 0 };
+    CHECK(barren.maximum_energy() == 0);
+    CHECK(barren.available_energy() == 0);
+
+    Simulation simulation({}, Environment{ 0, 0, 5, 0 });
+    for (int i = 0; i < 10; ++i) {
+        simulation.tick();
+    }
+    CHECK(cell_energy(simulation) == 0);
+}
+
+void test_demo_world_has_empty_wasteland() {
+    const auto start = make_demo_snapshot();
+    const auto& world = start.simulation.world;
+    std::size_t barren_cells = 0;
+    std::size_t rich_cells = 0;
+    const auto lights = world.cells(ResourceType::Light);
+    const auto chemicals = world.cells(ResourceType::Chemical);
+    for (std::size_t i = 0; i < lights.size(); ++i) {
+        const auto& light = lights[i];
+        const auto& chemical = chemicals[i];
+        if (light.maximum_energy() == 0 && chemical.maximum_energy() == 0) {
+            CHECK(light.available_energy() == 0 && chemical.available_energy() == 0);
+            ++barren_cells;
+        } else {
+            ++rich_cells;
+        }
+    }
+    CHECK(barren_cells > 0);
+    CHECK(rich_cells > barren_cells);
+}
+
 void test_scheduler_applies_phase_rates() {
     const EnvironmentScheduler scheduler({ { 10, 5, 1 }, { 20, 7, 2 } });
     Environment environment{ 0, 1000, 1, 1 };
@@ -470,6 +505,37 @@ void test_replication() {
 
     simulation.tick();
     CHECK(simulation.organisms()[1].age == 1);
+}
+
+void test_replication_exhaustion_is_counted_as_its_own_death_cause() {
+    // A parent whose energy is exactly the reproduction cost when it replicates spends everything
+    // on the child and dies at once; that death is exhaustion by reproduction, not starvation or
+    // predation. The idle prefix length that lands on exactly that energy depends on the cost
+    // constants (and on how many instructions run per tick), so try every length instead of
+    // hard-coding one.
+    int exhausted_runs = 0;
+    for (int idle_ticks = 0; idle_ticks < 60; ++idle_ticks) {
+        Genome program;
+        for (int i = 0; i < idle_ticks; ++i) {
+            const auto nop = encode_program({ {Opcode::Nop, 0, 0, 0} });
+            program.instructions.insert(program.instructions.end(), nop.instructions.begin(), nop.instructions.end());
+        }
+        const auto tail = encode_program({ {Opcode::Replicate, 0, 0, 0}, {Opcode::Halt, 0, 0, 0} });
+        program.instructions.insert(program.instructions.end(), tail.instructions.begin(), tail.instructions.end());
+
+        Simulation simulation({}, Environment{ 0, 100, 0, 0 });
+        simulation.add_organism(program);
+        for (int i = 0; i < idle_ticks + 1; ++i) {
+            simulation.tick();
+        }
+        const auto& stats = simulation.statistics();
+        if (stats.deaths_by_reproduction > 0) {
+            ++exhausted_runs;
+            CHECK(stats.deaths_by_no_energy >= stats.deaths_by_reproduction);
+        }
+        CHECK(stats.deaths_by_predation == 0);
+    }
+    CHECK(exhausted_runs >= 1);
 }
 
 void test_replication_respects_population_limit() {
@@ -767,6 +833,9 @@ void test_statistics_count_deaths_and_errors() {
     }
     CHECK(starving.statistics().deaths_by_no_energy == 1);
     CHECK(starving.statistics().deaths_by_age == 0);
+    // Plain starvation is neither predation nor exhaustion by reproduction.
+    CHECK(starving.statistics().deaths_by_predation == 0);
+    CHECK(starving.statistics().deaths_by_reproduction == 0);
 
     Simulation broken({}, Environment{ 0, 100, 0, 0 });
     broken.add_organism(encode_program({ {static_cast<Opcode>(0xFF), 0, 0, 0} }));
@@ -918,7 +987,7 @@ void test_world_cells() {
 void test_move_and_sense_with_direction() {
     auto organism = make_organism(encode_program({
         {Opcode::Move, static_cast<std::uint8_t>(Direction::South), 0, 0},
-        {Opcode::Move, 8, 0, 0},
+        {Opcode::Move, 10, 0, 0},
     }));
 
     const auto move = step(organism);
@@ -1138,6 +1207,10 @@ void test_attack_can_kill_and_leech_cannot() {
     }
     CHECK(attack.organisms().size() == 1);
     CHECK(attack.statistics().kills == 1);
+    // The kill is also counted as a death at zero energy, attributed to predation.
+    CHECK(attack.statistics().deaths_by_no_energy == 1);
+    CHECK(attack.statistics().deaths_by_predation == 1);
+    CHECK(attack.statistics().deaths_by_reproduction == 0);
 
     // A leech moves LeechAmount per tick and returns all of it to the leecher.
     Simulation leech({}, Environment{ 0, 100, 0, 0 });
@@ -1316,7 +1389,7 @@ void test_format_instruction() {
     CHECK(format_instruction({ Opcode::Attack, 0, 0, 0 }) == "ATTACK");
     CHECK(format_instruction({ Opcode::Leech, 0, 0, 0 }) == "LEECH");
     CHECK(format_instruction({ Opcode::Sense, 1, SenseCrowd, 0 }) == "SENSE R1, Crowd");
-    CHECK(format_instruction({ Opcode::Move, 9, 0, 0 }) == "MOVE ?9");
+    CHECK(format_instruction({ Opcode::Move, 10, 0, 0 }) == "MOVE ?10");
     CHECK(format_instruction({ Opcode::Harvest, 2, 0, 0 }) == "HARVEST R2, Light");
     CHECK(format_instruction({ Opcode::Harvest, 2, 1, 0 }) == "HARVEST R2, Chemical");
     CHECK(format_instruction({ Opcode::Replicate, 0, 0, 0 }) == "REPLICATE");
@@ -1798,6 +1871,15 @@ void test_snapshot_round_trip_and_continuation() {
     CHECK(snapshot_text(advance(loaded, 100)) == snapshot_text(advance(start, 300)));
     CHECK(snapshot_text(advance(saved, 100)) == snapshot_text(advance(start, 300)));
 
+    // The death-cause counters survive the trip, with their subset relation intact.
+    auto counters = saved;
+    counters.simulation.statistics.deaths_by_no_energy = 9;
+    counters.simulation.statistics.deaths_by_predation = 4;
+    counters.simulation.statistics.deaths_by_reproduction = 3;
+    const auto counters_back = read_text(snapshot_text(counters));
+    CHECK(counters_back.simulation.statistics.deaths_by_predation == 4);
+    CHECK(counters_back.simulation.statistics.deaths_by_reproduction == 3);
+
     // The demo state is rich enough to make that meaningful.
     CHECK(!loaded.simulation.organisms.empty());
     CHECK(loaded.lineage.size() > 24);
@@ -1885,6 +1967,302 @@ void test_simulation_rejects_inconsistent_state() {
     CHECK(rejects(broken_genome));
 }
 
+// ---- Water and organic matter ----
+
+// One-cell world with the given light, organic and water pools (the water pool holds up to 1000).
+World make_wet_world(
+    std::uint16_t width, std::uint16_t height, std::uint64_t light, std::uint64_t organic, std::uint64_t water,
+    std::uint32_t water_regeneration = 0)
+{
+    return World(
+        width, height,
+        Environment{ light, 1000, 0, 10 },
+        Environment{ 0, 1000, 0, 10 },
+        Environment{ organic, 1000, 0, 20 },
+        Environment{ water, 1000, water_regeneration, 20 });
+}
+
+SimulationConfig water_config() {
+    SimulationConfig config;
+    config.water.enabled = true;
+    return config;
+}
+
+// The same simulation, but with every organism at the given hydration.
+Simulation with_hydration(const Simulation& simulation, std::uint32_t hydration) {
+    auto state = simulation.state();
+    for (auto& organism : state.organisms) {
+        organism.hydration = hydration;
+    }
+    return Simulation(std::move(state));
+}
+
+const Genome idler = encode_program({ {Opcode::Halt, 0, 0, 0} });
+
+void test_water_is_off_by_default() {
+    Simulation simulation({}, make_wet_world(1, 1, 0, 0, 0));
+    simulation.add_organism(idler, { 0, 0 });
+
+    for (int i = 0; i < 20; ++i) {
+        simulation.tick();
+    }
+    CHECK(simulation.organisms().size() == 1);
+    CHECK(simulation.organisms().front().hydration == EnergyCosts::MaximumHydration);
+    CHECK(simulation.statistics().deaths_by_thirst == 0);
+}
+
+void test_organism_without_water_dies_of_thirst() {
+    Simulation base(water_config(), make_wet_world(1, 1, 0, 0, 0));
+    base.add_organism(idler, { 0, 0 });
+    auto simulation = with_hydration(base, 2 * EnergyCosts::ThirstPerTick + 1);
+
+    simulation.tick();
+    simulation.tick();
+    CHECK(simulation.organisms().size() == 1);
+    CHECK(simulation.organisms().front().hydration == 1);
+
+    simulation.tick();
+    CHECK(simulation.organisms().empty());
+    CHECK(simulation.statistics().deaths_by_thirst == 1);
+    CHECK(simulation.statistics().deaths_by_no_energy == 0);
+    CHECK(simulation.statistics().deaths_by_age == 0);
+}
+
+void test_passive_drinking_takes_water_from_the_cell() {
+    Simulation base(water_config(), make_wet_world(1, 1, 0, 0, 100));
+    base.add_organism(idler, { 0, 0 });
+    auto simulation = with_hydration(base, 100);
+
+    for (int i = 0; i < 10; ++i) {
+        simulation.tick();
+    }
+    CHECK(simulation.organisms().front().hydration
+        == 100 + 10 * (EnergyCosts::PassiveDrink - EnergyCosts::ThirstPerTick));
+    CHECK(simulation.world().cell(ResourceType::Water, { 0, 0 }).available_energy()
+        == 100 - 10 * EnergyCosts::PassiveDrink);
+    CHECK(simulation.statistics().energy_harvested[static_cast<std::size_t>(ResourceType::Water)]
+        == 10 * EnergyCosts::PassiveDrink);
+}
+
+void test_harvest_water_drinks_actively() {
+    const auto drinker = encode_program({
+        {Opcode::Load, 0, 50, 0},
+        {Opcode::Harvest, 0, static_cast<std::uint8_t>(ResourceType::Water), 0},
+        {Opcode::Halt, 0, 0, 0},
+    });
+    Simulation base(water_config(), make_wet_world(1, 1, 0, 0, 500));
+    base.add_organism(drinker, { 0, 0 });
+    auto simulation = with_hydration(base, 20);
+
+    simulation.tick();
+    // Passive drink and thirst first, then HARVEST up to the harvest rate of the water cell (20).
+    CHECK(simulation.organisms().front().hydration
+        == 20 + EnergyCosts::PassiveDrink - EnergyCosts::ThirstPerTick + 20);
+    CHECK(simulation.world().cell(ResourceType::Water, { 0, 0 }).available_energy()
+        == 500 - EnergyCosts::PassiveDrink - 20);
+}
+
+void test_dehydration_lowers_energy_gain() {
+    const auto farmer = encode_program({
+        {Opcode::Load, 0, 10, 0},
+        {Opcode::Harvest, 0, static_cast<std::uint8_t>(ResourceType::Light), 0},
+        {Opcode::Halt, 0, 0, 0},
+    });
+    const auto energy_after_one_tick = [&](const SimulationConfig& config, std::uint32_t hydration) {
+        Simulation base(config, make_wet_world(1, 1, 100, 0, 0));
+        base.add_organism(farmer, { 0, 0 });
+        auto simulation = with_hydration(base, hydration);
+        simulation.tick();
+        return simulation.organisms().front().energy;
+    };
+
+    const auto hydrated = energy_after_one_tick(water_config(), EnergyCosts::MaximumHydration);
+    const auto thirsty = energy_after_one_tick(water_config(), 30);
+    const auto ignoring_water = energy_after_one_tick({}, 30);
+
+    CHECK(thirsty < hydrated);
+    CHECK(hydrated - thirsty >= 3);
+    CHECK(ignoring_water == hydrated);
+}
+
+void test_reproduction_needs_hydration_and_newborns_start_hydrated() {
+    const auto offspring_count = [&](std::uint32_t hydration) {
+        Simulation base(water_config(), make_wet_world(1, 1, 0, 0, 0));
+        base.add_organism(replicator, { 0, 0 });
+        auto simulation = with_hydration(base, hydration);
+        simulation.tick();
+        return simulation.organisms().size();
+    };
+    CHECK(offspring_count(EnergyCosts::ReproductionMinHydration - 10) == 1);
+
+    Simulation base(water_config(), make_wet_world(1, 1, 0, 0, 0));
+    base.add_organism(replicator, { 0, 0 });
+    auto simulation = with_hydration(base, 120);
+    simulation.tick();
+    CHECK(simulation.organisms().size() == 2);
+    CHECK(simulation.organisms().back().hydration == EnergyCosts::OffspringHydration);
+}
+
+void test_water_senses_and_moves() {
+    auto organism = make_organism(encode_program({
+        {Opcode::Sense, 0, static_cast<std::uint8_t>(SenseTarget::Hydration), 0},
+        {Opcode::Sense, 1, static_cast<std::uint8_t>(SenseTarget::WaterLevel), 0},
+        {Opcode::Sense, 2, static_cast<std::uint8_t>(SenseTarget::OrganicEnergy), 0},
+    }));
+    organism.hydration = 77;
+    VMContext context;
+    context.energy[static_cast<std::size_t>(ResourceType::Water)][0] = 5;
+    context.energy[static_cast<std::size_t>(ResourceType::Organic)][0] = 9;
+    for (int i = 0; i < 3; ++i) {
+        VirtualMachine{}.step(organism, context);
+    }
+    CHECK(organism.state.registers[0] == 77);
+    CHECK(organism.state.registers[1] == 5);
+    CHECK(organism.state.registers[2] == 9);
+
+    // The cell to the east is the only wet one, the cell to the north-west has organic matter.
+    auto world = make_wet_world(3, 1, 0, 0, 0);
+    world.cell(ResourceType::Water, { 2, 0 }) = Environment{ 50, 1000, 0, 20 };
+    world.cell(ResourceType::Organic, { 0, 0 }) = Environment{ 50, 1000, 0, 20 };
+    Simulation simulation({}, world);
+    simulation.add_organism(encode_program({ {Opcode::Move, static_cast<std::uint8_t>(MoveMode::TowardWater), 0, 0} }), { 1, 0 });
+    simulation.add_organism(encode_program({ {Opcode::Move, static_cast<std::uint8_t>(MoveMode::TowardOrganic), 0, 0} }), { 1, 0 });
+    simulation.tick();
+    CHECK(simulation.organisms()[0].position == Position(2, 0));
+    CHECK(simulation.organisms()[1].position == Position(0, 0));
+}
+
+void test_seasons_freeze_and_thaw_the_water() {
+    const SeasonCycle seasons(100, 20);
+    const auto spring = seasons.state_at(0);
+    const auto winter = seasons.state_at(300);
+
+    CHECK(spring.water_multiplier > 1.0 && spring.water_access == 1.0);
+    CHECK(winter.water_multiplier < 1.0 && winter.water_access < 1.0);
+    CHECK(seasons.multiplier(ResourceType::Water, 0) == Seasons[0].water_multiplier);
+    CHECK(seasons.multiplier(ResourceType::Organic, 0) == 1.0);
+
+    // Summer holds before it blends into autumn, winter blends into the snowmelt of spring.
+    const auto melting = seasons.state_at(390);
+    CHECK(melting.water_multiplier > winter.water_multiplier);
+    CHECK(melting.water_access > winter.water_access);
+}
+
+void test_season_scales_water_regeneration() {
+    SimulationConfig config;
+    config.season.enabled = true;
+    config.season.season_ticks = 100;
+    config.season.transition_ticks = 20;
+
+    auto world = make_wet_world(1, 1, 0, 0, 0, 10);
+    Simulation simulation(config, world);
+    simulation.tick();
+    const auto expected = static_cast<std::uint64_t>(std::lround(10 * Seasons[0].water_multiplier));
+    CHECK(simulation.world().cell(ResourceType::Water, { 0, 0 }).available_energy() == expected);
+}
+
+void test_dead_organism_leaves_organic_matter() {
+    SimulationConfig config;
+    config.organic.enabled = true;
+    config.maximum_age = 1;
+
+    Simulation simulation(config, make_wet_world(1, 1, 0, 0, 0));
+    simulation.add_organism(idler, { 0, 0 });
+    simulation.tick();
+
+    CHECK(simulation.organisms().empty());
+    CHECK(simulation.statistics().deaths_by_age == 1);
+    const auto organic = simulation.world().cell(ResourceType::Organic, { 0, 0 }).available_energy();
+    CHECK(organic > EnergyCosts::CorpseEnergy);
+    CHECK(organic == simulation.statistics().organic_deposited);
+    // Without the organic mechanic the energy goes to the light pool as it always did.
+    CHECK(simulation.world().cell(ResourceType::Light, { 0, 0 }).available_energy() == 0);
+
+    config.organic.enabled = false;
+    Simulation plain(config, make_wet_world(1, 1, 0, 0, 0));
+    plain.add_organism(idler, { 0, 0 });
+    plain.tick();
+    CHECK(plain.world().cell(ResourceType::Organic, { 0, 0 }).available_energy() == 0);
+    CHECK(plain.world().cell(ResourceType::Light, { 0, 0 }).available_energy() > 0);
+}
+
+void test_organic_matter_decays_into_chemical_energy() {
+    SimulationConfig config;
+    config.organic.enabled = true;
+
+    Simulation simulation(config, make_wet_world(1, 1, 0, 100, 0));
+    simulation.tick();
+
+    const auto rotten = 100 * EnergyCosts::OrganicDecayPercent / 100;
+    CHECK(simulation.world().cell(ResourceType::Organic, { 0, 0 }).available_energy() == 100 - rotten);
+    CHECK(simulation.world().cell(ResourceType::Chemical, { 0, 0 }).available_energy()
+        == rotten * EnergyCosts::OrganicToChemicalPercent / 100);
+
+    // A tiny leftover still rots, at least 1 per tick, until nothing is left.
+    Simulation small(config, make_wet_world(1, 1, 0, 3, 0));
+    for (int i = 0; i < 3; ++i) {
+        small.tick();
+    }
+    CHECK(small.world().cell(ResourceType::Organic, { 0, 0 }).available_energy() == 0);
+}
+
+void test_organisms_scavenge_organic_matter() {
+    const auto scavenger = encode_program({
+        {Opcode::Load, 0, 30, 0},
+        {Opcode::Harvest, 0, static_cast<std::uint8_t>(ResourceType::Organic), 0},
+        {Opcode::Halt, 0, 0, 0},
+    });
+    SimulationConfig config;
+    config.organic.enabled = true;
+
+    Simulation simulation(config, make_wet_world(1, 1, 0, 100, 0));
+    simulation.add_organism(scavenger, { 0, 0 });
+    simulation.tick();
+
+    // The harvest rate of the organic pool (20) limits what can be taken; decay happened first.
+    const auto rotten = 100 * EnergyCosts::OrganicDecayPercent / 100;
+    CHECK(simulation.world().cell(ResourceType::Organic, { 0, 0 }).available_energy() == 100 - rotten - 20);
+    CHECK(simulation.statistics().energy_harvested[static_cast<std::size_t>(ResourceType::Organic)] == 20);
+    CHECK(simulation.organisms().front().energy
+        == EnergyCosts::InitialEnergy - EnergyCosts::Maintenance - 3 * EnergyCosts::InstructionExecution + 20);
+}
+
+void test_demo_world_has_dry_desert_and_wet_forest() {
+    const auto start = make_demo_snapshot();
+    CHECK(start.simulation.config.water.enabled && start.simulation.config.organic.enabled);
+
+    const auto& light = start.simulation.world.cells(ResourceType::Light);
+    const auto& water = start.simulation.world.cells(ResourceType::Water);
+    std::uint64_t desert_capacity = 0, other_capacity = 0, desert_cells = 0, other_cells = 0;
+    for (std::size_t i = 0; i < light.size(); ++i) {
+        if (light[i].maximum_energy() == 0) {
+            desert_capacity += water[i].maximum_energy();
+            ++desert_cells;
+        } else {
+            other_capacity += water[i].maximum_energy();
+            ++other_cells;
+        }
+    }
+    CHECK(desert_cells > 0 && other_cells > 0);
+    CHECK(desert_capacity / desert_cells <= 20);
+    CHECK(other_capacity / other_cells >= 100);
+}
+
+void test_snapshot_keeps_hydration_and_the_new_pools() {
+    auto saved = advance(make_demo_snapshot(), 50);
+    saved.simulation.organisms.front().hydration = 37;
+    saved.simulation.statistics.deaths_by_thirst = 5;
+
+    const auto loaded = read_text(snapshot_text(saved));
+    CHECK(loaded.simulation.organisms.front().hydration == 37);
+    CHECK(loaded.simulation.statistics.deaths_by_thirst == 5);
+    CHECK(loaded.simulation.config.water.enabled && loaded.simulation.config.organic.enabled);
+    CHECK(loaded.simulation.world.total_energy(ResourceType::Water)
+        == saved.simulation.world.total_energy(ResourceType::Water));
+    CHECK(loaded.simulation.world.total_energy(ResourceType::Organic)
+        == saved.simulation.world.total_energy(ResourceType::Organic));
+}
+
 void test_demo_scenario_uses_both_resources() {
     // The demo world has real springs of both resources, and a chemical farmer among its founders,
     // so a long enough run should harvest energy of both kinds (not just light). With the larger,
@@ -1959,6 +2337,8 @@ int main() {
         test_season_cycle_holds_then_blends_smoothly();
         test_simulation_scales_regeneration_with_season();
         test_assign_biomes_covers_every_cell_and_is_deterministic();
+        test_barren_cells_hold_no_energy();
+        test_demo_world_has_empty_wasteland();
         test_scheduler_applies_phase_rates();
         test_simulation_follows_schedule();
         test_world_geometry();
@@ -1979,6 +2359,7 @@ int main() {
         test_energy_drops();
         test_new_strategies();
         test_replication();
+        test_replication_exhaustion_is_counted_as_its_own_death_cause();
         test_replication_respects_population_limit();
         test_sleep_skips_ticks();
         test_halted_organism_still_ages_and_pays_maintenance();
@@ -2026,6 +2407,20 @@ int main() {
         test_snapshot_keeps_schedules_and_pending_requests();
         test_damaged_snapshots_are_rejected();
         test_simulation_rejects_inconsistent_state();
+        test_water_is_off_by_default();
+        test_organism_without_water_dies_of_thirst();
+        test_passive_drinking_takes_water_from_the_cell();
+        test_harvest_water_drinks_actively();
+        test_dehydration_lowers_energy_gain();
+        test_reproduction_needs_hydration_and_newborns_start_hydrated();
+        test_water_senses_and_moves();
+        test_seasons_freeze_and_thaw_the_water();
+        test_season_scales_water_regeneration();
+        test_dead_organism_leaves_organic_matter();
+        test_organic_matter_decays_into_chemical_energy();
+        test_organisms_scavenge_organic_matter();
+        test_demo_world_has_dry_desert_and_wet_forest();
+        test_snapshot_keeps_hydration_and_the_new_pools();
         test_demo_scenario_uses_both_resources();
         test_replay_reproduces_the_experiment();
         test_valid_operands_mutation_keeps_opcodes_valid();

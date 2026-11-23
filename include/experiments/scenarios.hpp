@@ -14,7 +14,7 @@
 enum class Biome : std::uint8_t {
     LightPlains,     // mostly light springs, little chemical energy
     ChemicalFields,   // mostly chemical springs, little light energy
-    Wasteland,       // springs of either kind are rare
+    Wasteland,       // barren: cells hold no energy at all, so these regions stay empty
     Transitional      // a middle ground between the other three
 };
 

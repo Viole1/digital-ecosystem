@@ -35,7 +35,7 @@ PopulationSnapshot take_snapshot(const Simulation& simulation) {
         snapshot.shannon_diversity -= share * std::log(share);
     }
 
-    const auto deaths = snapshot.totals.deaths_by_no_energy + snapshot.totals.deaths_by_age;
+    const auto deaths = snapshot.totals.deaths_by_no_energy + snapshot.totals.deaths_by_age + snapshot.totals.deaths_by_thirst;
     if (deaths > 0) {
         snapshot.average_lifespan = static_cast<double>(snapshot.totals.dead_lifespan_sum) / deaths;
         snapshot.average_offspring_per_organism =

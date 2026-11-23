@@ -6,6 +6,8 @@ export interface Organism {
   energy: number;
   age: number;
   generation: number;
+  // 0..200: how hydrated the organism is; at 0 it dies of thirst.
+  hydration: number;
   color: string;
 }
 
@@ -15,15 +17,24 @@ export interface Organism {
 export interface SimulationStatistics {
   births: number;
   mutated_births: number;
+  // Every death that left zero energy, whatever the cause. deaths_by_predation and
+  // deaths_by_reproduction are subsets of it; the remainder is starvation (see deathCauses()).
   deaths_by_no_energy: number;
   deaths_by_age: number;
+  deaths_by_predation: number;
+  deaths_by_reproduction: number;
+  // Died of dehydration with energy left. A separate counter, not part of deaths_by_no_energy.
+  deaths_by_thirst: number;
+  // Total energy that dead organisms left behind in the organic pool.
+  organic_deposited: number;
   vm_errors: number;
   kills: number;
   energy_stolen: number;
   max_generation_reached: number;
   peak_population: number;
-  // Indexed like ResourceType: [light, chemical].
-  energy_harvested: [number, number];
+  // Indexed like ResourceType: [light, chemical, organic, water]. The water entry is the amount
+  // of water drunk, not energy.
+  energy_harvested: [number, number, number, number];
   dead_lifespan_sum: number;
   dead_offspring_sum: number;
 }
@@ -33,6 +44,11 @@ export interface SimulationStatistics {
 // firmware/esp32/main/shared_state.hpp's EpochSummary.
 export interface EpochSummary {
   ticks: number;
+  // Wall-clock length of the epoch, in milliseconds.
+  duration_ms: number;
+  // The season the population died out in ("" when seasons are disabled).
+  season_enabled: boolean;
+  season_name: string;
   statistics: SimulationStatistics;
 }
 
@@ -64,6 +80,8 @@ export interface SimState {
   ticks_per_second: number;
   light_fraction: number;
   chemical_fraction: number;
+  water_fraction: number;
+  organic_fraction: number;
   lineage_records: number;
   world_width: number;
   world_height: number;
@@ -72,6 +90,10 @@ export interface SimState {
   // between harvests (they regenerate), plain cells don't. See shared_state.hpp.
   light_energy: number[];
   chemical_energy: number[];
+  // Same layout for water (frozen in winter, replenished by snowmelt and rain) and for organic
+  // matter left by dead organisms.
+  water_level: number[];
+  organic_level: number[];
   // Which biome (see experiments/scenarios.hpp) each cell belongs to, row-major like the energy
   // grids above. Fixed for the whole run -- a pure function of world size and a fixed seed.
   biome: number[];

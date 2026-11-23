@@ -92,25 +92,32 @@ std::vector<Biome> assign_biomes(std::uint16_t width, std::uint16_t height, Rand
 namespace {
 
 // How likely a cell of this biome is to be a spring (out of 100) and the regeneration rate it
-// gets if it is, for light and chemical independently. Transitional is close to the map-wide
-// average of the other three, so it reads as "ordinary ground" between the more extreme biomes.
-// Averaged over all four (assuming roughly equal area, which the 2-seeds-each Voronoi partition
-// gives in practice), these land close to the pre-biome uniform scenario's 7%/5% density and
-// 10/8 regeneration -- so the *total* energy budget of the map is similar, only its geography
-// changed from speckled to clustered.
+// gets if it is, for light and chemical independently. Transitional sits between the two rich
+// biomes and the empty one, so it reads as "ordinary ground". Wasteland is barren: nothing grows
+// or can be stored there, so roughly a quarter of the map (and a quarter of all random energy
+// drops) is genuinely empty -- organisms that wander in simply starve unless they cross it.
 struct BiomeProfile {
     std::uint32_t light_spring_percent;
     std::uint32_t light_regeneration;
     std::uint32_t chemical_spring_percent;
     std::uint32_t chemical_regeneration;
+    // A barren biome has cells that cannot hold any energy at all (capacity 0), so it stays truly
+    // empty -- no springs, and energy drops that land there are simply lost -- instead of merely
+    // having a low spring density. Wasteland is the only one: a visible "nothing here" region.
+    bool barren;
+    // Water of every cell of the biome: its capacity and regeneration rate. Wasteland is a desert
+    // (almost no water, only rain), plains are dry-ish, the transitional ground is a forest and
+    // chemical fields are wetlands.
+    std::uint32_t water_capacity;
+    std::uint32_t water_regeneration;
 };
 
 const BiomeProfile& profile_for(Biome biome) {
     static constexpr std::array<BiomeProfile, 4> Profiles{ {
-        /* LightPlains    */ { 20, 14, 2, 6 },
-        /* ChemicalFields */ { 2, 6, 16, 12 },
-        /* Wasteland      */ { 2, 5, 2, 5 },
-        /* Transitional   */ { 7, 10, 5, 8 },
+        /* LightPlains    */ { 22, 14, 1, 6, false, 120, 2 },
+        /* ChemicalFields */ { 1, 6, 18, 12, false, 200, 4 },
+        /* Wasteland      */ { 0, 0, 0, 0, true, 12, 0 },
+        /* Transitional   */ { 7, 10, 5, 8, false, 200, 3 },
     } };
     return Profiles[static_cast<std::size_t>(biome)];
 }
@@ -133,6 +140,16 @@ World make_random_world(std::uint16_t width, std::uint16_t height) {
     for (std::uint16_t y = 0; y < height; ++y) {
         for (std::uint16_t x = 0; x < width; ++x) {
             const auto& profile = profile_for(biomes[static_cast<std::size_t>(y) * width + x]);
+            // Water is part of the terrain: every cell holds some, but a desert barely any. Dead
+            // organisms leave organic matter in any cell, even a barren one.
+            world.cell(ResourceType::Water, { x, y }) = Environment{
+                profile.water_capacity / 2, profile.water_capacity, profile.water_regeneration, 20 };
+            world.cell(ResourceType::Organic, { x, y }) = Environment{ 0, 200, 0, 20 };
+            if (profile.barren) {
+                world.cell(ResourceType::Light, { x, y }) = Environment{ 0, 0, 0, 0 };
+                world.cell(ResourceType::Chemical, { x, y }) = Environment{ 0, 0, 0, 0 };
+                continue;
+            }
             if (random.next_below(100) < profile.light_spring_percent) {
                 world.cell(ResourceType::Light, { x, y }) = Environment{ 100, 200, profile.light_regeneration, 10 };
             }
@@ -156,7 +173,10 @@ Snapshot make_demo_snapshot(std::uint16_t width, std::uint16_t height, std::uint
     config.mutation.deletion_ppm = 20000;
     config.drops[static_cast<std::size_t>(ResourceType::Light)] = { 3, 80 };
     config.drops[static_cast<std::size_t>(ResourceType::Chemical)] = { 2, 90 };
+    config.drops[static_cast<std::size_t>(ResourceType::Water)] = { 10, 40 };   // rain
     config.season.enabled = true;
+    config.water.enabled = true;
+    config.organic.enabled = true;
 
     Simulation simulation(config, make_random_world(width, height));
     LineageTracker lineage;

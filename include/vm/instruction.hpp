@@ -31,7 +31,10 @@ enum class SenseTarget : std::uint8_t {
 	Age = 1,
 	LightEnergy = 2,
 	ChemicalEnergy = 3,
-	Crowd = 4           // number of other organisms in the cell
+	Crowd = 4,          // number of other organisms in the cell
+	Hydration = 5,      // the organism's own hydration
+	OrganicEnergy = 6,  // organic matter in the looked-at cell
+	WaterLevel = 7      // water in the looked-at cell
 };
 
 // SENSE operand c for the energy and crowd targets: where to look.
@@ -43,7 +46,9 @@ inline constexpr std::size_t SenseLookCount = 1 + DirectionCount;
 //   Random          a random neighbor;
 //   TowardLight     the neighbor with strictly more light than the own cell, none if there is no such one
 //   TowardChemical  the same for chemical energy;
-//   TowardCrowd     the neighbor with the most other organisms, a random neighbor if all neighbors are empty.
+//   TowardCrowd     the neighbor with the most other organisms, a random neighbor if all neighbors are empty;
+//   TowardOrganic   the neighbor with strictly more organic matter than the own cell;
+//   TowardWater     the neighbor with strictly more water than the own cell.
 enum class MoveMode : std::uint8_t {
 	North = 0,
 	East = 1,
@@ -52,10 +57,12 @@ enum class MoveMode : std::uint8_t {
 	Random = 4,
 	TowardLight = 5,
 	TowardChemical = 6,
-	TowardCrowd = 7
+	TowardCrowd = 7,
+	TowardOrganic = 8,
+	TowardWater = 9
 };
 
-inline constexpr std::size_t MoveModeCount = 8;
+inline constexpr std::size_t MoveModeCount = 10;
 
 struct Instruction {
 	Opcode opcode{};

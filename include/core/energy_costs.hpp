@@ -32,6 +32,33 @@ namespace EnergyCosts {
 
 	static_assert(Maintenance > 0, "Maintenance must cost energy");
 
+	// Hydration (only used when SimulationConfig::water is enabled). Every tick an organism loses
+	// ThirstPerTick and passively drinks up to PassiveDrink from the water of its cell; it dies at 0.
+	// Below HydrationComfort the energy it gains from HARVEST shrinks linearly down to
+	// DehydratedEfficiencyPercent. Reproduction needs ReproductionMinHydration; a newborn starts
+	// with OffspringHydration (the parent's water is not spent on it).
+	inline constexpr std::uint32_t MaximumHydration = 200;
+	inline constexpr std::uint32_t ThirstPerTick = 2;
+	inline constexpr std::uint32_t PassiveDrink = 4;
+	inline constexpr std::uint32_t HydrationComfort = 100;
+	inline constexpr std::uint32_t DehydratedEfficiencyPercent = 25;
+	inline constexpr std::uint32_t ReproductionMinHydration = 60;
+	inline constexpr std::uint32_t OffspringHydration = 100;
+
+	// Organic matter (only used when SimulationConfig::organic is enabled). A dead organism leaves
+	// the share of its remaining energy given by death_energy_return_percent plus CorpseEnergy in
+	// the organic pool of its cell. Every tick a cell loses OrganicDecayPercent of its organic
+	// matter (at least 1); OrganicToChemicalPercent of what decays becomes chemical energy of the
+	// same cell, the rest is gone.
+	inline constexpr std::uint32_t CorpseEnergy = 10;
+	inline constexpr std::uint32_t OrganicDecayPercent = 2;
+	inline constexpr std::uint32_t OrganicToChemicalPercent = 50;
+
+	static_assert(MaximumHydration >= HydrationComfort && OffspringHydration <= MaximumHydration
+		&& ReproductionMinHydration <= MaximumHydration && DehydratedEfficiencyPercent <= 100
+		&& OrganicToChemicalPercent <= 100 && OrganicDecayPercent <= 100,
+		"Inconsistent water and organic constants");
+
 	static_assert(
 		InstructionExecution > 0,
 		"Instruction execution must cost energy"

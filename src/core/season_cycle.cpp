@@ -30,6 +30,8 @@ SeasonState SeasonCycle::state_at(std::uint64_t tick) const noexcept {
 	if (position < hold_length) {
 		state.light_multiplier = current.light_multiplier;
 		state.chemical_multiplier = current.chemical_multiplier;
+		state.water_multiplier = current.water_multiplier;
+		state.water_access = current.water_access;
 		return state;
 	}
 
@@ -40,10 +42,18 @@ SeasonState SeasonCycle::state_at(std::uint64_t tick) const noexcept {
 	state.light_multiplier = current.light_multiplier + (next.light_multiplier - current.light_multiplier) * blend;
 	state.chemical_multiplier =
 		current.chemical_multiplier + (next.chemical_multiplier - current.chemical_multiplier) * blend;
+	state.water_multiplier = current.water_multiplier + (next.water_multiplier - current.water_multiplier) * blend;
+	state.water_access = current.water_access + (next.water_access - current.water_access) * blend;
 	return state;
 }
 
 double SeasonCycle::multiplier(ResourceType type, std::uint64_t tick) const noexcept {
 	const auto state = state_at(tick);
-	return type == ResourceType::Light ? state.light_multiplier : state.chemical_multiplier;
+	switch (type) {
+	case ResourceType::Light: return state.light_multiplier;
+	case ResourceType::Chemical: return state.chemical_multiplier;
+	case ResourceType::Water: return state.water_multiplier;
+	case ResourceType::Organic: break;
+	}
+	return 1.0;
 }

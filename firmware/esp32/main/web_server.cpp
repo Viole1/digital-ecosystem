@@ -39,21 +39,27 @@ WebServerDeps g_deps{};
 // a hand-rolled scan avoids pulling a JSON library (and its managed-component download) in for
 // about a dozen fields.
 
-// energy_harvested is indexed by ResourceType (Light = 0, Chemical = 1), same order as
-// light_fraction/chemical_fraction in build_state_json. Shared by the live, still-growing
+// energy_harvested is indexed by ResourceType (Light, Chemical, Organic, Water -- for water it is
+// the hydration drunk), same order as the *_fraction fields in build_state_json. Shared by the live, still-growing
 // statistics (PublicState::statistics) and the frozen statistics of an epoch that just ended
 // (EpochSummary::statistics) -- both are the same SimulationStatistics shape.
 std::string build_statistics_json(const SimulationStatistics& s) {
-    char buf[512];
+    char buf[900];
     std::snprintf(buf, sizeof(buf),
         "{\"births\":%llu,\"mutated_births\":%llu,\"deaths_by_no_energy\":%llu,"
-        "\"deaths_by_age\":%llu,\"vm_errors\":%llu,\"kills\":%llu,\"energy_stolen\":%llu,"
-        "\"max_generation_reached\":%llu,\"peak_population\":%llu,\"energy_harvested\":[%llu,%llu],"
+        "\"deaths_by_age\":%llu,\"deaths_by_predation\":%llu,\"deaths_by_reproduction\":%llu,"
+        "\"deaths_by_thirst\":%llu,\"organic_deposited\":%llu,"
+        "\"vm_errors\":%llu,\"kills\":%llu,\"energy_stolen\":%llu,"
+        "\"max_generation_reached\":%llu,\"peak_population\":%llu,\"energy_harvested\":[%llu,%llu,%llu,%llu],"
         "\"dead_lifespan_sum\":%llu,\"dead_offspring_sum\":%llu}",
         static_cast<unsigned long long>(s.births),
         static_cast<unsigned long long>(s.mutated_births),
         static_cast<unsigned long long>(s.deaths_by_no_energy),
         static_cast<unsigned long long>(s.deaths_by_age),
+        static_cast<unsigned long long>(s.deaths_by_predation),
+        static_cast<unsigned long long>(s.deaths_by_reproduction),
+        static_cast<unsigned long long>(s.deaths_by_thirst),
+        static_cast<unsigned long long>(s.organic_deposited),
         static_cast<unsigned long long>(s.vm_errors),
         static_cast<unsigned long long>(s.kills),
         static_cast<unsigned long long>(s.energy_stolen),
@@ -61,13 +67,19 @@ std::string build_statistics_json(const SimulationStatistics& s) {
         static_cast<unsigned long long>(s.peak_population),
         static_cast<unsigned long long>(s.energy_harvested[0]),
         static_cast<unsigned long long>(s.energy_harvested[1]),
+        static_cast<unsigned long long>(s.energy_harvested[2]),
+        static_cast<unsigned long long>(s.energy_harvested[3]),
         static_cast<unsigned long long>(s.dead_lifespan_sum),
         static_cast<unsigned long long>(s.dead_offspring_sum));
     return buf;
 }
 
 std::string build_epoch_json(const EpochSummary& epoch) {
-    return "{\"ticks\":" + std::to_string(epoch.ticks) + ",\"statistics\":"
+    const auto season_name = epoch.season_enabled ? Seasons[epoch.season_index].name : "";
+    return "{\"ticks\":" + std::to_string(epoch.ticks)
+        + ",\"duration_ms\":" + std::to_string(epoch.duration_ms)
+        + ",\"season_enabled\":" + (epoch.season_enabled ? "true" : "false")
+        + ",\"season_name\":\"" + season_name + "\",\"statistics\":"
         + build_statistics_json(epoch.statistics) + "}";
 }
 
@@ -117,12 +129,13 @@ void append_byte_array_json(std::string& json, const std::array<std::uint8_t, Wo
 
 std::string build_state_json(const PublicState& state) {
     std::string json;
-    json.reserve(768 + state.organism_count * 96 + WorldCellCount * 12 + 900);
+    json.reserve(768 + state.organism_count * 104 + WorldCellCount * 20 + 1100);
     char buf[640];
 
     std::snprintf(buf, sizeof(buf),
         "{\"tick\":%llu,\"population\":%u,\"max_population\":%u,\"paused\":%s,\"auto_paused\":%s,"
         "\"ticks_per_second\":%d,\"light_fraction\":%.4f,\"chemical_fraction\":%.4f,"
+        "\"water_fraction\":%.4f,\"organic_fraction\":%.4f,"
         "\"lineage_records\":%u,\"world_width\":%d,\"world_height\":%d,"
         "\"achieved_ticks_per_second\":%.2f,\"average_tick_time_us\":%.1f,"
         "\"simulation_load_percent\":%.1f,\"births_per_minute\":%.2f,\"deaths_per_minute\":%.2f,"
@@ -132,6 +145,7 @@ std::string build_state_json(const PublicState& state) {
         static_cast<unsigned>(state.max_population),
         state.paused ? "true" : "false", state.auto_paused ? "true" : "false",
         state.ticks_per_second, state.light_fraction, state.chemical_fraction,
+        state.water_fraction, state.organic_fraction,
         static_cast<unsigned>(state.lineage_records),
         CONFIG_DIGITAL_ECOSYSTEM_WORLD_WIDTH, CONFIG_DIGITAL_ECOSYSTEM_WORLD_HEIGHT,
         state.achieved_ticks_per_second, state.average_tick_time_us, state.simulation_load_percent,
@@ -151,6 +165,10 @@ std::string build_state_json(const PublicState& state) {
     append_byte_array_json(json, state.light_energy);
     json += ",\"chemical_energy\":";
     append_byte_array_json(json, state.chemical_energy);
+    json += ",\"water_level\":";
+    append_byte_array_json(json, state.water_level);
+    json += ",\"organic_level\":";
+    append_byte_array_json(json, state.organic_level);
     json += ",\"biome\":";
     append_byte_array_json(json, state.biome);
     json += ",\"statistics\":";
@@ -168,12 +186,12 @@ std::string build_state_json(const PublicState& state) {
         const auto& organism = state.organisms[i];
         std::snprintf(buf, sizeof(buf),
             "%s{\"id\":%llu,\"parent_id\":%llu,\"x\":%u,\"y\":%u,\"energy\":%u,\"age\":%u,"
-            "\"generation\":%u,\"color\":\"#%02x%02x%02x\"}",
+            "\"generation\":%u,\"hydration\":%u,\"color\":\"#%02x%02x%02x\"}",
             i == 0 ? "" : ",",
             static_cast<unsigned long long>(organism.id), static_cast<unsigned long long>(organism.parent_id),
             static_cast<unsigned>(organism.x), static_cast<unsigned>(organism.y),
             static_cast<unsigned>(organism.energy), static_cast<unsigned>(organism.age),
-            static_cast<unsigned>(organism.generation),
+            static_cast<unsigned>(organism.generation), static_cast<unsigned>(organism.hydration),
             organism.color.r, organism.color.g, organism.color.b);
         json += buf;
     }
